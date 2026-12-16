@@ -59,7 +59,9 @@ build-sbf-program:
 	cargo build-sbf --manifest-path program/Cargo.toml $(ARGS)
 	cargo build-sbf --manifest-path program/tests/fixtures/cpi-caller/Cargo.toml $(ARGS)
 
-# The known-answer tests, run through the offline binary.
+# The CLI tests start `solana-test-validator` with the program that
+# `build-sbf-program` builds (CI restores it from the build job), then the
+# known-answer tests, run through the offline binary.
 test-clients-registry-cli:
 	cargo test --release --manifest-path clients/registry-cli/Cargo.toml $(ARGS)
 	cargo run --release -p solana-pq-keys -- kat

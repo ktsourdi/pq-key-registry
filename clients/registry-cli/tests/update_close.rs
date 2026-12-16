@@ -1,12 +1,13 @@
 //! `update` and `close` for a wallet whose seed the tool cannot read, with the
 //! lock under a passphrase, signed in two steps. Runs the real binary against a
-//! mock JSON-RPC node.
+//! local test validator.
 
 mod common;
 
 use {
     base64::{engine::general_purpose::STANDARD as BASE64, Engine},
     common::*,
+    serial_test::serial,
     solana_address::Address,
     solana_keypair::{write_keypair_file, Keypair},
     solana_signer::Signer,
@@ -15,10 +16,12 @@ use {
 /// An `update` or `close` left unsent contains the current unlock, and says
 /// so; `register` has nothing to warn about.
 #[test]
+#[serial]
 fn an_unsent_update_warns_that_it_contains_the_unlock() {
     let f = Fixture::new("warn");
     f.holder_files();
     registered(&f);
+    let before = f.registry();
 
     let update = update(&f, &["--sign-only"]);
     let printed = text(&update);
@@ -32,15 +35,17 @@ fn an_unsent_update_warns_that_it_contains_the_unlock() {
         "{}",
         text(&close)
     );
-    assert!(f.rpc.node.0.lock().unwrap().is_empty());
+    assert_eq!(f.registry(), before);
 }
 
 /// A failure before anything is sent reveals no unlock, so it must not say so.
 #[test]
+#[serial]
 fn a_missing_signature_is_not_reported_as_a_revealed_unlock() {
     let f = Fixture::new("local");
     f.holder_files();
     registered(&f);
+    let before = f.registry();
 
     for out in [close(&f, &[]), update(&f, &[])] {
         let printed = text(&out);
@@ -48,12 +53,13 @@ fn a_missing_signature_is_not_reported_as_a_revealed_unlock() {
         assert!(printed.contains("missing signature"), "{printed}");
         assert!(!printed.contains("revealed"), "{printed}");
     }
-    assert!(f.rpc.node.0.lock().unwrap().is_empty());
+    assert_eq!(f.registry(), before);
 }
 
 /// A `--signer` for an address that is signed here would replace a valid
 /// signature, so it is refused, and so is the same address twice.
 #[test]
+#[serial]
 fn signer_refuses_an_address_that_is_already_signed() {
     let f = Fixture::new("dup");
     f.holder_files();
@@ -86,16 +92,18 @@ fn signer_refuses_an_address_that_is_already_signed() {
         &["--blockhash", &hash, "--signer", &twice, "--signer", &twice],
     );
     assert!(text(&out).contains("given twice"), "{}", text(&out));
-    assert!(f.rpc.node.0.lock().unwrap().is_empty());
+    assert!(f.registry().is_none());
 }
 
 /// `update` is rebuilt from the blockhash and the nonce that `--sign-only`
 /// printed, and sent with the wallet's signature; `close` has no nonce.
 #[test]
+#[serial]
 fn update_and_close_sign_only_then_signer() {
     let f = Fixture::new("update");
     f.holder_files();
     registered(&f);
+    let (before, deposit) = f.registry().unwrap();
     let address = f.wallet.pubkey().to_string();
 
     let printed = text(&update(&f, &["--sign-only"]));
@@ -117,10 +125,18 @@ fn update_and_close_sign_only_then_signer() {
         ],
     );
     assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(f.rpc.node.0.lock().unwrap().len(), 1);
-    assert_eq!(f.rpc.node.0.lock().unwrap()[0].message_data(), message);
+    assert_eq!(field(&text(&out), "updated:"), signature);
+    // The same keys, so the same root; a new lock under the same passphrase,
+    // with the printed nonce.
+    let (after, _) = f.registry().unwrap();
+    assert_eq!(after.root, before.root);
+    assert_eq!(BASE64.encode(after.lock_nonce), nonce);
+    assert_ne!(after.lock_nonce, before.lock_nonce);
+    assert_eq!(after.lock, f.passphrase_lock(&after.lock_nonce));
 
-    let printed = text(&close(&f, &["--sign-only"]));
+    // An empty account receives the deposit, so its balance is exactly that.
+    let destination = Address::new_unique().to_string();
+    let printed = text(&close(&f, &["--sign-only", "--destination", &destination]));
     assert!(!printed.contains("--lock-nonce"), "{printed}");
     let message = BASE64
         .decode(field(&printed, "message to sign (base64):"))
@@ -130,6 +146,8 @@ fn update_and_close_sign_only_then_signer() {
     let out = close(
         &f,
         &[
+            "--destination",
+            &destination,
             "--blockhash",
             &blockhash,
             "--signer",
@@ -137,12 +155,17 @@ fn update_and_close_sign_only_then_signer() {
         ],
     );
     assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(f.rpc.node.0.lock().unwrap().len(), 2);
+    assert!(f.registry().is_none());
+    assert_eq!(
+        f.rpc.get_balance(&destination.parse().unwrap()).unwrap(),
+        deposit
+    );
 }
 
 /// The lock that is registered now has a public unlock, so `update` refuses
 /// its nonce for the next lock.
 #[test]
+#[serial]
 fn update_refuses_the_current_lock_nonce() {
     let f = Fixture::new("current");
     f.holder_files();

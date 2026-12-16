@@ -33,9 +33,12 @@ wincode = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
-solana-transaction = { workspace = true, features = ["wincode"] }
+serial_test = { workspace = true }
+tempfile = { workspace = true }
 wincode = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = { workspace = true }
 
 [lints]
 workspace = true

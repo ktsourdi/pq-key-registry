@@ -1,144 +1,146 @@
-//! Shared by the offline signing tests: a mock JSON-RPC node, a fixture with a
-//! wallet whose seed the tool cannot read, and the commands under test.
+//! Shared by the CLI tests: a local `solana-test-validator` with the registry
+//! program, a fixture with a wallet whose seed the tool cannot read, and the
+//! commands under test.
+//!
+//! The validator loads `solana_pq_key_registry_program.so` from `SBF_OUT_DIR`
+//! (`target/deploy`, set in `.cargo/config.toml`). Build it first: `make
+//! build-sbf-program`. `solana-test-validator` must be on `PATH`.
 
 #![allow(dead_code)]
 
 use {
     base64::{engine::general_purpose::STANDARD as BASE64, Engine},
-    serde_json::{json, Value},
     solana_address::Address,
+    solana_commitment_config::CommitmentConfig,
+    solana_hash::Hash,
     solana_keypair::{write_keypair_file, Keypair},
-    solana_pq_key_registry_interface::scheme::SchemeId,
+    solana_pq_key_registry_interface::{
+        find_registry_address, lock::LockNonce, scheme::SchemeId, state::Registry,
+    },
     solana_pq_key_registry_keys::{
         backend::{RustCryptoBackend, SignatureBackend},
+        derive::LockSecret,
         tree::SELF_CHECK_MESSAGE,
     },
+    solana_rpc_client::rpc_client::RpcClient,
     solana_signer::Signer,
-    solana_transaction::Transaction,
     std::{
         fs,
-        io::{Read, Write},
-        net::{TcpListener, TcpStream},
+        net::TcpListener,
         path::{Path, PathBuf},
-        process::{Command, Output},
-        sync::{Arc, Mutex},
+        process::{Child, Command, Output, Stdio},
         thread,
+        time::{Duration, Instant},
     },
+    tempfile::TempDir,
+    wincode::ZeroCopy,
 };
 
-/// A JSON-RPC node that answers what the CLI asks of an empty cluster and
-/// records the transactions it is sent.
-pub struct MockRpc {
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
+
+/// The passphrase of the update lock, in the `pass` file of `holder_files`.
+pub const PASSPHRASE: &str = "correct horse battery staple";
+
+/// How long the validator may take to make its first block.
+const STARTUP: Duration = Duration::from_secs(30);
+
+/// A `solana-test-validator` on ports of its own, killed on drop.
+pub struct TestValidator {
+    child: Child,
     pub url: String,
-    pub node: Arc<Shared>,
+    /// Deleted after the validator is killed: fields drop after `drop` runs.
+    ledger: TempDir,
 }
 
-pub type Shared = (Mutex<Vec<Transaction>>, Mutex<Option<(Address, Vec<u8>)>>);
-
-pub fn respond(method: &str, params: &Value, node: &Shared) -> Result<Value, String> {
-    let (sent, registry) = node;
-    let ctx = |value: Value| json!({ "context": { "slot": 1 }, "value": value });
-    Ok(match method {
-        "getAccountInfo" => ctx(match &*registry.lock().unwrap() {
-            None => Value::Null,
-            Some((owner, data)) => json!({
-                "lamports": 1_684_320, "owner": owner.to_string(),
-                "data": [BASE64.encode(data), "base64"],
-                "executable": false, "rentEpoch": 0, "space": data.len(),
-            }),
-        }),
-        "getBalance" => ctx(json!(0)),
-        "getMinimumBalanceForRentExemption" => json!(1_684_320),
-        "getLatestBlockhash" => ctx(json!({
-            "blockhash": Address::new_from_array([7; 32]).to_string(),
-            "lastValidBlockHeight": 1000,
-        })),
-        "getBlockHeight" => json!(10),
-        "isBlockhashValid" => ctx(json!(true)),
-        "sendTransaction" => {
-            let b64 = params[0].as_str().ok_or("no transaction")?;
-            let bytes = BASE64.decode(b64).map_err(|e| e.to_string())?;
-            let tx: Transaction = wincode::deserialize(&bytes).map_err(|e| e.to_string())?;
-            let sig = tx.signatures[0].to_string();
-            sent.lock().unwrap().push(tx);
-            json!(sig)
-        }
-        "getSignatureStatuses" => ctx(json!([{
-            "slot": 1, "confirmations": null, "err": null,
-            "status": { "Ok": null }, "confirmationStatus": "finalized",
-        }])),
-        other => return Err(format!("mock RPC: unexpected method {other}")),
-    })
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
-pub fn serve(mut stream: TcpStream, node: &Shared) {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let (header_end, len) = loop {
-        let n = stream.read(&mut chunk).unwrap_or(0);
-        if n == 0 {
-            return;
+impl TestValidator {
+    /// Starts a validator with the registry program at `program_id` and with
+    /// `mint` funded, and waits until it makes blocks.
+    pub fn start(program_id: &Address, mint: &Address) -> Self {
+        let out_dir = std::env::var_os("SBF_OUT_DIR").expect("SBF_OUT_DIR is not set");
+        let program = Path::new(&out_dir).join("solana_pq_key_registry_program.so");
+        assert!(
+            program.exists(),
+            "{} not found: build it with `make build-sbf-program`",
+            program.display()
+        );
+        let ledger = TempDir::new().unwrap();
+        let rpc_port = free_port();
+        let mut command = Command::new("solana-test-validator");
+        command
+            .arg("--ledger")
+            .arg(ledger.path())
+            .args(["--rpc-port", &rpc_port.to_string()])
+            .args(["--faucet-port", &free_port().to_string()])
+            .args(["--mint", &mint.to_string()])
+            .args(["--bpf-program", &program_id.to_string()])
+            .arg(&program)
+            .args(["--reset", "--quiet"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // Kill the validator if the test process dies without running `drop`.
+        #[cfg(target_os = "linux")]
+        // SAFETY: `prctl` is async-signal-safe, as `pre_exec` requires.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&buf[..at]).to_lowercase();
-            let len = head
-                .lines()
-                .find_map(|l| l.strip_prefix("content-length:"))
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            break (at.saturating_add(4), len);
-        }
-    };
-    let body_end = header_end.saturating_add(len);
-    while buf.len() < body_end {
-        let n = stream.read(&mut chunk).unwrap_or(0);
-        if n == 0 {
-            return;
-        }
-        buf.extend_from_slice(&chunk[..n]);
+        let child = command
+            .spawn()
+            .expect("cannot run `solana-test-validator`: is the Solana CLI on PATH?");
+        let mut validator = Self {
+            child,
+            url: format!("http://127.0.0.1:{rpc_port}"),
+            ledger,
+        };
+        // Built before waiting, so that a panic here still kills it.
+        validator.wait_until_ready();
+        validator
     }
-    let req: Value = serde_json::from_slice(&buf[header_end..body_end]).unwrap();
-    let reply = |r: &Value| match respond(r["method"].as_str().unwrap_or(""), &r["params"], node) {
-        Ok(result) => json!({ "jsonrpc": "2.0", "id": r["id"], "result": result }),
-        Err(message) => {
-            json!({ "jsonrpc": "2.0", "id": r["id"], "error": { "code": -32601, "message": message } })
-        }
-    };
-    let body = match req.as_array() {
-        Some(batch) => Value::Array(batch.iter().map(reply).collect()),
-        None => reply(&req),
-    }
-    .to_string();
-    let _ = write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-}
 
-impl MockRpc {
-    pub fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let node: Arc<Shared> = Arc::default();
-        let shared = node.clone();
-        thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let shared = shared.clone();
-                thread::spawn(move || serve(stream, &shared));
+    fn wait_until_ready(&mut self) {
+        let rpc = RpcClient::new_with_commitment(self.url.clone(), CommitmentConfig::confirmed());
+        let start = Instant::now();
+        while !rpc.get_slot().is_ok_and(|slot| slot > 0) {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("solana-test-validator exited ({status}) before it was ready");
             }
-        });
-        Self { url, node }
+            assert!(
+                start.elapsed() < STARTUP,
+                "solana-test-validator was not ready within {STARTUP:?}"
+            );
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+impl Drop for TestValidator {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 pub struct Fixture {
     pub dir: PathBuf,
-    pub rpc: MockRpc,
     pub program_id: Address,
     /// Stands in for a hardware wallet: the CLI is given its address only.
+    /// Funded at genesis, it pays the fees and the deposit.
     pub wallet: Keypair,
+    pub rpc: RpcClient,
+    pub validator: TestValidator,
 }
 
 impl Fixture {
@@ -146,11 +148,17 @@ impl Fixture {
         let dir = std::env::temp_dir().join(format!("pq-reg-e2e-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        let program_id = Address::new_unique();
+        let wallet = Keypair::new();
+        let validator = TestValidator::start(&program_id, &wallet.pubkey());
+        let rpc =
+            RpcClient::new_with_commitment(validator.url.clone(), CommitmentConfig::confirmed());
         Self {
             dir,
-            rpc: MockRpc::start(),
-            program_id: Address::new_unique(),
-            wallet: Keypair::new(),
+            program_id,
+            wallet,
+            rpc,
+            validator,
         }
     }
 
@@ -175,7 +183,7 @@ impl Fixture {
         fs::write(self.path("key.sig"), BASE64.encode(&sig)).unwrap();
         write_keypair_file(&self.wallet, self.path("wallet.json")).unwrap();
         let pass = self.path("pass");
-        fs::write(&pass, "correct horse battery staple\n").unwrap();
+        fs::write(&pass, format!("{PASSPHRASE}\n")).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -188,12 +196,33 @@ impl Fixture {
             .args(args)
             .args([
                 "-u",
-                &self.rpc.url,
+                &self.validator.url,
                 "--program-id",
                 &self.program_id.to_string(),
             ])
             .output()
             .unwrap()
+    }
+
+    /// The wallet's registry on chain and its balance, or `None` if there is
+    /// no registry.
+    pub fn registry(&self) -> Option<(Registry, u64)> {
+        let (address, _) = find_registry_address(&self.program_id, &self.wallet.pubkey());
+        let account = self
+            .rpc
+            .get_account_with_commitment(&address, self.rpc.commitment())
+            .unwrap()
+            .value?;
+        assert_eq!(account.owner, self.program_id);
+        let registry = Registry::from_bytes(&account.data).unwrap().clone();
+        Some((registry, account.lamports))
+    }
+
+    /// The lock that the passphrase of `holder_files` sets with `nonce`.
+    pub fn passphrase_lock(&self, nonce: &LockNonce) -> Hash {
+        LockSecret::from_passphrase(PASSPHRASE, &self.wallet.pubkey().to_bytes())
+            .unwrap()
+            .lock(nonce)
     }
 }
 
@@ -247,28 +276,29 @@ pub fn register(f: &Fixture, key_file: &Path, extra: &[&str]) -> Output {
     f.cli(&args)
 }
 
-/// Makes the registry hold the lock of the passphrase in `holder_files`, and
-/// returns its nonce.
-pub fn registered(f: &Fixture) -> [u8; 16] {
-    use solana_pq_key_registry_interface::state::{Registry, ACCOUNT_LEN};
-    use solana_pq_key_registry_keys::derive::LockSecret;
-
-    let address = f.wallet.pubkey();
-    let nonce = [5u8; 16];
-    let secret =
-        LockSecret::from_passphrase("correct horse battery staple", &address.to_bytes()).unwrap();
-    let reg = Registry {
-        account_version: 1,
-        bump: 0,
-        wallet: address.to_bytes(),
-        root: solana_hash::Hash::new_from_array([1; 32]),
-        lock_nonce: nonce,
-        lock: secret.lock(&nonce),
-    };
-    let mut data = Vec::with_capacity(ACCOUNT_LEN);
-    wincode::serialize_into(&mut data, &reg).unwrap();
-    *f.rpc.node.1.lock().unwrap() = Some((f.program_id, data));
-    nonce
+/// Registers the wallet in two steps, as `register.rs` does, and returns the
+/// nonce of its lock.
+pub fn registered(f: &Fixture) -> LockNonce {
+    let key_file = f.path("keys.json");
+    let printed = text(&register(f, &key_file, &["--sign-only"]));
+    let message = BASE64
+        .decode(field(&printed, "message to sign (base64):"))
+        .unwrap();
+    let signature = f.wallet.sign_message(&message);
+    let out = register(
+        f,
+        &key_file,
+        &[
+            "--blockhash",
+            &field(&printed, "blockhash:"),
+            "--lock-nonce",
+            &field(&printed, "lock-nonce:"),
+            "--signer",
+            &format!("{}={signature}", f.wallet.pubkey()),
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    f.registry().expect("no registry on chain").0.lock_nonce
 }
 
 /// `update` of the wallet to the imported key, with `extra` arguments.

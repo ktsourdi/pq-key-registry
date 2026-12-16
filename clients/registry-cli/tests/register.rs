@@ -1,19 +1,22 @@
 //! `register` for a wallet whose seed the tool cannot read: `--sign-only`
 //! prints the message to sign, and a second run with `--blockhash` and
 //! `--signer` rebuilds the same transaction and sends it. Runs the real
-//! binary against a mock JSON-RPC node.
+//! binary against a local test validator.
 
 mod common;
 
 use {
     base64::{engine::general_purpose::STANDARD as BASE64, Engine},
     common::*,
+    serial_test::serial,
     solana_address::Address,
     solana_keypair::Keypair,
+    solana_pq_key_registry_interface::state::ACCOUNT_LEN,
     solana_signer::Signer,
 };
 
 #[test]
+#[serial]
 fn register_without_the_seed_then_sign_only_and_signer() {
     let f = Fixture::new("ok");
     f.holder_files();
@@ -29,7 +32,7 @@ fn register_without_the_seed_then_sign_only_and_signer() {
     let printed = text(&out);
     assert!(out.status.success(), "{printed}");
     assert!(printed.contains("not sent"), "{printed}");
-    assert!(f.rpc.node.0.lock().unwrap().is_empty());
+    assert!(f.registry().is_none());
     // An unsent root has no key file yet, so a rerun is not blocked.
     assert!(!key_file.exists());
     assert!(printed.contains("no key file written"), "{printed}");
@@ -60,24 +63,29 @@ fn register_without_the_seed_then_sign_only_and_signer() {
         ],
     );
     assert!(out.status.success(), "{}", text(&out));
-    assert!(text(&out).contains("registered:"), "{}", text(&out));
     assert!(key_file.exists());
+    // The very transaction that was signed landed: the wallet pays the fee,
+    // so its signature is the transaction's.
+    assert_eq!(field(&text(&out), "registered:"), signature);
 
-    // The node got the very transaction that was signed, for the registry
-    // program, with `Create` last.
-    let sent = f.rpc.node.0.lock().unwrap();
-    assert_eq!(sent.len(), 1);
-    let tx = &sent[0];
-    assert_eq!(tx.message_data(), message);
-    assert!(tx.signatures[0].verify(f.wallet.pubkey().as_ref(), &message));
-    let last = tx.message.instructions.last().unwrap();
-    assert_eq!(
-        tx.message.account_keys[usize::from(last.program_id_index)],
-        f.program_id
-    );
+    // The registry holds the wallet, the lock of the passphrase under the
+    // printed nonce, and the rent-exempt deposit; its root is the key file's.
+    let (registry, lamports) = f.registry().expect("no registry on chain");
+    assert_eq!(registry.wallet, f.wallet.pubkey().to_bytes());
+    assert_eq!(BASE64.encode(registry.lock_nonce), nonce);
+    assert_eq!(registry.lock, f.passphrase_lock(&registry.lock_nonce));
+    let rent = f
+        .rpc
+        .get_minimum_balance_for_rent_exemption(ACCOUNT_LEN)
+        .unwrap();
+    assert_eq!(lamports, rent);
+    let out = f.cli(&["status", "--key-file", key_file.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("matches key file"), "{}", text(&out));
 }
 
 #[test]
+#[serial]
 fn signer_refuses_a_signature_of_another_key() {
     let f = Fixture::new("bad");
     f.holder_files();
@@ -135,5 +143,5 @@ fn signer_refuses_a_signature_of_another_key() {
         ],
     );
     assert!(text(&out).contains("invalid signature"), "{}", text(&out));
-    assert!(f.rpc.node.0.lock().unwrap().is_empty());
+    assert!(f.registry().is_none());
 }

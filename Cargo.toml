@@ -96,4 +96,7 @@ serde_json = "1.0.157"
 wincode = { version = "0.6", default-features = false }
 
 # Testing
+libc = "0.2"
 mollusk-svm = "0.18"
+serial_test = "4.0.1"
+tempfile = "3.27.0"

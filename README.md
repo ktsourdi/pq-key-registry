@@ -166,10 +166,10 @@ and [key sets and key files](docs/USAGE.md#key-sets-and-key-files).
 | `solana-pq-key-registry` | [`clients/registry-cli/`](clients/registry-cli) | The on-chain binary: `register`, `update`, `close`, `status`. |
 
 ```sh
-cargo build-sbf --manifest-path program/Cargo.toml   # the program tests load this .so
+cargo build-sbf --manifest-path program/Cargo.toml   # the program and CLI tests load this .so
 cargo build-sbf --manifest-path program/tests/fixtures/cpi-caller/Cargo.toml
 cargo test --workspace --release                     # includes the known-answer tests
-cargo test -p solana-pq-key-registry --release       # CLI end to end, against a mock RPC
+cargo test -p solana-pq-key-registry --release       # CLI end to end, on solana-test-validator
 examples/a-imported-keys.sh                          # end to end on a local validator
 # (also b-new-keys.sh, c-keypair.sh and c-mnemonic.sh; CI runs all four)
 ```
