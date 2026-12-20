@@ -10,6 +10,7 @@ use {
     solana_instruction::Instruction,
     solana_instruction_error::InstructionError,
     solana_keypair::Keypair,
+    solana_nonce::{state::State, versions::Versions},
     solana_pq_key_registry_cli_common::wallet::read_keypair,
     solana_pq_key_registry_interface::{
         error::RegistryError,
@@ -122,40 +123,25 @@ impl SignerArgs {
     }
 }
 
-/// The length of an initialized nonce account (`nonce::versions::Versions`
-/// in `bincode`): version and state tags, then the authority and the
-/// durable nonce, then the fee calculator.
-const NONCE_ACCOUNT_LEN: usize = 80;
-
 /// The authority and the durable nonce of the nonce account `data`.
 fn parse_nonce_account(address: &Address, data: &[u8]) -> Result<(Address, Hash), String> {
-    let tag = |at: usize| {
-        data.get(at..at.saturating_add(4))
-            .map(|b| b == [1, 0, 0, 0])
-    };
-    let key = |at: usize| -> [u8; 32] {
-        data.get(at..at.saturating_add(32))
-            .and_then(|b| b.try_into().ok())
-            .unwrap_or_default()
-    };
-    if data.len() != NONCE_ACCOUNT_LEN {
-        return Err(format!("{address} is not a nonce account"));
+    let not_a_nonce_account = || format!("{address} is not a nonce account");
+    if data.len() != State::size() {
+        return Err(not_a_nonce_account());
     }
+    let versions: Versions = wincode::deserialize(data).map_err(|_| not_a_nonce_account())?;
     // The state first: an uninitialized account is also in the legacy
     // layout (all zeros), and upgrading it would not help.
-    if tag(4) != Some(true) {
+    let State::Initialized(nonce) = versions.state() else {
         return Err(format!("nonce account {address} is not initialized"));
-    }
-    if tag(0) != Some(true) {
+    };
+    if matches!(versions, Versions::Legacy(_)) {
         return Err(format!(
             "nonce account {address} has the legacy layout, which the runtime no longer \
              accepts: run `solana upgrade-nonce-account {address}`"
         ));
     }
-    Ok((
-        Address::new_from_array(key(8)),
-        Hash::new_from_array(key(40)),
-    ))
+    Ok((nonce.authority, nonce.blockhash()))
 }
 
 /// Who signs a registry transaction. The wallet always must; the fee payer
@@ -481,41 +467,46 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {super::*, solana_nonce::state::DurableNonce};
 
     /// A nonce account is read only in the current, initialized layout.
     #[test]
     fn nonce_account_layout() {
         let address = Address::new_unique();
-        let mut data = vec![0u8; NONCE_ACCOUNT_LEN];
-        data[0] = 1;
-        data[4] = 1;
-        data[8..40].copy_from_slice(&[3; 32]);
-        data[40..72].copy_from_slice(&[9; 32]);
+        let authority = Address::new_from_array([3; 32]);
+        let durable = DurableNonce::from_blockhash(&Hash::new_from_array([9; 32]));
+        // An account is as long as the initialized state, whatever it holds.
+        let account = |versions: &Versions| {
+            let mut data = wincode::serialize(versions).unwrap();
+            data.resize(State::size(), 0);
+            data
+        };
+        let initialized = State::new_initialized(&authority, durable, 5000);
+        let data = account(&Versions::Current(Box::new(initialized.clone())));
         assert_eq!(
             parse_nonce_account(&address, &data),
-            Ok((
-                Address::new_from_array([3; 32]),
-                Hash::new_from_array([9; 32])
-            ))
+            Ok((authority, *durable.as_hash()))
         );
-        let mut legacy = data.clone();
-        legacy[0] = 0;
-        assert!(parse_nonce_account(&address, &legacy)
-            .unwrap_err()
-            .contains("legacy"));
-        let mut uninitialized = data.clone();
-        uninitialized[4] = 0;
+        assert!(
+            parse_nonce_account(&address, &account(&Versions::Legacy(Box::new(initialized))))
+                .unwrap_err()
+                .contains("legacy")
+        );
+        let uninitialized = account(&Versions::Current(Box::new(State::Uninitialized)));
         assert!(parse_nonce_account(&address, &uninitialized)
             .unwrap_err()
             .contains("not initialized"));
         // All zeros is the legacy layout too, but not initialized is what
         // matters.
-        let zeros = [0u8; NONCE_ACCOUNT_LEN];
+        let zeros = vec![0u8; State::size()];
         assert!(parse_nonce_account(&address, &zeros)
             .unwrap_err()
             .contains("not initialized"));
-        assert!(parse_nonce_account(&address, &data[..79]).is_err());
+        for not_a_nonce_account in [&data[..79], &[0xff; 80]] {
+            assert!(parse_nonce_account(&address, not_a_nonce_account)
+                .unwrap_err()
+                .contains("not a nonce account"));
+        }
     }
 
     /// Registry error codes are named only for the registry's instructions.
