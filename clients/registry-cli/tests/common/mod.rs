@@ -59,12 +59,21 @@ pub struct TestValidator {
     ledger: TempDir,
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// Free ports for the validator's RPC and its faucet. The validator also
+/// serves WebSocket on the port after the RPC port, so that one is free too,
+/// and the faucet port is neither. All three are held until they are all
+/// found, so the second search cannot return a port of the first.
+fn free_ports() -> (u16, u16) {
+    let bind = |port: u16| TcpListener::bind(("127.0.0.1", port));
+    loop {
+        let rpc = bind(0).unwrap();
+        let rpc_port = rpc.local_addr().unwrap().port();
+        let Some(_websocket) = rpc_port.checked_add(1).and_then(|port| bind(port).ok()) else {
+            continue;
+        };
+        let faucet = bind(0).unwrap();
+        return (rpc_port, faucet.local_addr().unwrap().port());
+    }
 }
 
 impl TestValidator {
@@ -79,13 +88,13 @@ impl TestValidator {
             program.display()
         );
         let ledger = TempDir::new().unwrap();
-        let rpc_port = free_port();
+        let (rpc_port, faucet_port) = free_ports();
         let mut command = Command::new("solana-test-validator");
         command
             .arg("--ledger")
             .arg(ledger.path())
             .args(["--rpc-port", &rpc_port.to_string()])
-            .args(["--faucet-port", &free_port().to_string()])
+            .args(["--faucet-port", &faucet_port.to_string()])
             .args(["--mint", &mint.to_string()])
             .args(["--bpf-program", &program_id.to_string()])
             .arg(&program)
@@ -257,8 +266,7 @@ impl Fixture {
             .rpc
             .get_minimum_balance_for_rent_exemption(State::size())
             .unwrap();
-        let create =
-            create_nonce_account(&self.wallet.pubkey(), &nonce.pubkey(), authority, rent);
+        let create = create_nonce_account(&self.wallet.pubkey(), &nonce.pubkey(), authority, rent);
         self.send(&create, &[&nonce]).unwrap();
         nonce.pubkey()
     }
