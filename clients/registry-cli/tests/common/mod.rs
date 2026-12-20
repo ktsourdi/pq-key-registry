@@ -1,6 +1,6 @@
 //! Shared by the CLI tests: a local `solana-test-validator` with the registry
-//! program, a fixture with a wallet whose seed the tool cannot read, and the
-//! commands under test.
+//! program, a fixture with a wallet whose seed the tool cannot read, its nonce
+//! accounts, and the commands under test.
 //!
 //! The validator loads `solana_pq_key_registry_program.so` from `SBF_OUT_DIR`
 //! (`target/deploy`, set in `.cargo/config.toml`). Build it first: `make
@@ -13,7 +13,9 @@ use {
     solana_address::Address,
     solana_commitment_config::CommitmentConfig,
     solana_hash::Hash,
+    solana_instruction::Instruction,
     solana_keypair::{write_keypair_file, Keypair},
+    solana_nonce::{state::State, versions::Versions},
     solana_pq_key_registry_interface::{
         find_registry_address, lock::LockNonce, scheme::SchemeId, state::Registry,
     },
@@ -23,7 +25,11 @@ use {
         tree::SELF_CHECK_MESSAGE,
     },
     solana_rpc_client::rpc_client::RpcClient,
+    solana_rpc_client_api::client_error::Error as ClientError,
+    solana_signature::Signature,
     solana_signer::Signer,
+    solana_system_interface::instruction::{advance_nonce_account, create_nonce_account},
+    solana_transaction::Transaction,
     std::{
         fs,
         net::TcpListener,
@@ -223,6 +229,62 @@ impl Fixture {
         LockSecret::from_passphrase(PASSPHRASE, &self.wallet.pubkey().to_bytes())
             .unwrap()
             .lock(nonce)
+    }
+
+    /// Sends `instructions` in a transaction that the wallet pays for and
+    /// signs, with `signers`.
+    fn send(
+        &self,
+        instructions: &[Instruction],
+        signers: &[&Keypair],
+    ) -> Result<Signature, ClientError> {
+        let mut all = vec![&self.wallet];
+        all.extend_from_slice(signers);
+        let tx = Transaction::new_signed_with_payer(
+            instructions,
+            Some(&self.wallet.pubkey()),
+            &all,
+            self.rpc.get_latest_blockhash()?,
+        );
+        self.rpc.send_and_confirm_transaction(&tx)
+    }
+
+    /// Creates a nonce account of `authority`, paid for by the wallet, and
+    /// returns its address.
+    pub fn nonce_account(&self, authority: &Address) -> Address {
+        let nonce = Keypair::new();
+        let rent = self
+            .rpc
+            .get_minimum_balance_for_rent_exemption(State::size())
+            .unwrap();
+        let create =
+            create_nonce_account(&self.wallet.pubkey(), &nonce.pubkey(), authority, rent);
+        self.send(&create, &[&nonce]).unwrap();
+        nonce.pubkey()
+    }
+
+    /// The durable nonce that the nonce account `address` holds.
+    pub fn durable_nonce(&self, address: &Address) -> Hash {
+        let data = self.rpc.get_account_data(address).unwrap();
+        let versions: Versions = wincode::deserialize(&data).unwrap();
+        let State::Initialized(nonce) = versions.state() else {
+            panic!("nonce account {address} is not initialized");
+        };
+        nonce.blockhash()
+    }
+
+    /// Advances the nonce account `address`, whose authority is the wallet.
+    pub fn advance_nonce(&self, address: &Address) {
+        let before = self.durable_nonce(address);
+        let advance = advance_nonce_account(address, &self.wallet.pubkey());
+        // A nonce account is not advanced twice under one blockhash, so this
+        // fails until the validator makes a block after the last advance.
+        let start = Instant::now();
+        while self.send(std::slice::from_ref(&advance), &[]).is_err() {
+            assert!(start.elapsed() < STARTUP, "nonce account was not advanced");
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert_ne!(self.durable_nonce(address), before);
     }
 }
 
