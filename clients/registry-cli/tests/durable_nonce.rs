@@ -31,12 +31,10 @@ fn update_with_a_durable_nonce_sign_only_then_signer() {
     let durable = f.durable_nonce(&nonce);
     let nonce_arg = nonce.to_string();
 
-    let out = update(&f, &["--sign-only", "--nonce", &nonce_arg]);
-    let printed = text(&out);
-    assert!(out.status.success(), "{printed}");
-    let blockhash = field(&printed, "blockhash:");
-    assert_eq!(blockhash, durable.to_string());
-    assert_eq!(field(&printed, "nonce account:"), nonce_arg);
+    let unsent = sign_only(&f, update, &["--nonce", &nonce_arg]);
+    let printed = &unsent.printed;
+    assert_eq!(unsent.blockhash, durable.to_string());
+    assert_eq!(field(printed, "nonce account:"), nonce_arg);
     assert!(
         printed.contains("until the nonce account is advanced"),
         "{printed}"
@@ -46,21 +44,15 @@ fn update_with_a_durable_nonce_sign_only_then_signer() {
         printed.contains(&format!("solana new-nonce {nonce}")),
         "{printed}"
     );
-    assert_eq!(field(&printed, "missing:"), wallet.to_string());
-    let message = BASE64
-        .decode(field(&printed, "message to sign (base64):"))
-        .unwrap();
-    let lock_nonce = field(&printed, "lock-nonce:");
-    let signature = f.wallet.sign_message(&message).to_string();
-    let signer = format!("{wallet}={signature}");
+    assert_eq!(field(printed, "missing:"), wallet.to_string());
 
     let without_blockhash = [
         "--nonce",
         &nonce_arg,
         "--lock-nonce",
-        &lock_nonce,
+        unsent.lock_nonce(),
         "--signer",
-        &signer,
+        &unsent.signer(&f.wallet),
     ];
     let out = update(&f, &without_blockhash);
     assert!(!out.status.success(), "{}", text(&out));
@@ -68,26 +60,14 @@ fn update_with_a_durable_nonce_sign_only_then_signer() {
     assert_eq!(f.registry(), before);
     assert_eq!(f.durable_nonce(&nonce), durable);
 
-    let out = update(
-        &f,
-        &[
-            "--nonce",
-            &nonce_arg,
-            "--blockhash",
-            &blockhash,
-            "--lock-nonce",
-            &lock_nonce,
-            "--signer",
-            &signer,
-        ],
-    );
+    let out = unsent.send(&[&f.wallet]);
     assert!(out.status.success(), "{}", text(&out));
     // The very transaction that was signed landed: it advanced the nonce
     // account and set the lock with the printed nonce.
-    assert_eq!(field(&text(&out), "updated:"), signature);
+    assert_eq!(field(&text(&out), "updated:"), unsent.signature(&f.wallet));
     assert_ne!(f.durable_nonce(&nonce), durable);
     let (after, _) = f.registry().unwrap();
-    assert_eq!(BASE64.encode(after.lock_nonce), lock_nonce);
+    assert_eq!(BASE64.encode(after.lock_nonce), unsent.lock_nonce());
 }
 
 /// What the node says of a transaction whose fee payer has no account.
@@ -104,7 +84,6 @@ fn a_failed_send_with_a_durable_nonce_says_how_to_cancel() {
     f.holder_files();
     registered(&f);
     let before = f.registry();
-    let wallet = f.wallet.pubkey();
     let payer = Keypair::new();
     write_keypair_file(&payer, f.path("payer.json")).unwrap();
     let payer_file = f.path("payer.json").display().to_string();
@@ -117,25 +96,7 @@ fn a_failed_send_with_a_durable_nonce_says_how_to_cancel() {
     // paid for by the empty fee payer.
     let rerun = |flags: &[&str]| {
         let flags = [&["--fee-payer", &payer_file], flags].concat();
-        let mut first = vec!["--sign-only"];
-        first.extend_from_slice(&flags);
-        let printed = text(&update(&f, &first));
-        let message = BASE64
-            .decode(field(&printed, "message to sign (base64):"))
-            .unwrap();
-        let blockhash = field(&printed, "blockhash:");
-        let lock_nonce = field(&printed, "lock-nonce:");
-        let signer = format!("{wallet}={}", f.wallet.sign_message(&message));
-        let mut second = flags.clone();
-        second.extend_from_slice(&[
-            "--blockhash",
-            &blockhash,
-            "--lock-nonce",
-            &lock_nonce,
-            "--signer",
-            &signer,
-        ]);
-        update(&f, &second)
+        sign_only(&f, update, &flags).send(&[&f.wallet])
     };
 
     let out = rerun(&["--nonce", &nonce_arg]);
@@ -176,46 +137,28 @@ fn register_with_a_nonce_authority_keypair() {
     let durable = f.durable_nonce(&nonce);
     let authority_file = f.path("authority.json").display().to_string();
 
-    let out = register(
+    let unsent = sign_only(
         &f,
+        register,
         &[
-            "--sign-only",
             "--nonce",
             &nonce.to_string(),
             "--nonce-authority",
             &authority_file,
         ],
     );
-    let printed = text(&out);
-    assert!(out.status.success(), "{printed}");
+    let printed = &unsent.printed;
     assert!(
-        field(&printed, "signed here:").starts_with(&format!("{}=", authority.pubkey())),
+        field(printed, "signed here:").starts_with(&format!("{}=", authority.pubkey())),
         "{printed}"
     );
-    assert_eq!(field(&printed, "missing:"), f.wallet.pubkey().to_string());
-    let message = BASE64
-        .decode(field(&printed, "message to sign (base64):"))
-        .unwrap();
-    let signature = f.wallet.sign_message(&message).to_string();
-    let blockhash = field(&printed, "blockhash:");
-    let lock_nonce = field(&printed, "lock-nonce:");
-    let out = register(
-        &f,
-        &[
-            "--nonce",
-            &nonce.to_string(),
-            "--nonce-authority",
-            &authority_file,
-            "--blockhash",
-            &blockhash,
-            "--lock-nonce",
-            &lock_nonce,
-            "--signer",
-            &format!("{}={signature}", f.wallet.pubkey()),
-        ],
-    );
+    assert_eq!(field(printed, "missing:"), f.wallet.pubkey().to_string());
+    let out = unsent.send(&[&f.wallet]);
     assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(field(&text(&out), "registered:"), signature);
+    assert_eq!(
+        field(&text(&out), "registered:"),
+        unsent.signature(&f.wallet)
+    );
     assert!(f.registry().is_some());
     assert_ne!(f.durable_nonce(&nonce), durable);
 }
@@ -267,23 +210,12 @@ fn an_advanced_nonce_without_blockhash_is_named_in_the_error() {
     let nonce = f.nonce_account(&wallet);
     let nonce_arg = nonce.to_string();
 
-    let out = close(&f, &["--sign-only", "--nonce", &nonce_arg]);
-    let printed = text(&out);
-    assert!(out.status.success(), "{printed}");
-    let message = BASE64
-        .decode(field(&printed, "message to sign (base64):"))
-        .unwrap();
-    let signature = f.wallet.sign_message(&message).to_string();
+    let unsent = sign_only(&f, close, &["--nonce", &nonce_arg]);
 
     f.advance_nonce(&nonce);
     let out = close(
         &f,
-        &[
-            "--nonce",
-            &nonce_arg,
-            "--signer",
-            &format!("{wallet}={signature}"),
-        ],
+        &["--nonce", &nonce_arg, "--signer", &unsent.signer(&f.wallet)],
     );
     let printed = text(&out);
     assert!(!out.status.success(), "{printed}");
@@ -308,18 +240,12 @@ fn register_with_a_nonce_authority_address_and_signer() {
     let nonce_arg = nonce.to_string();
     let authority_arg = authority.pubkey().to_string();
 
-    let out = register(
+    let unsent = sign_only(
         &f,
-        &[
-            "--sign-only",
-            "--nonce",
-            &nonce_arg,
-            "--nonce-authority",
-            &authority_arg,
-        ],
+        register,
+        &["--nonce", &nonce_arg, "--nonce-authority", &authority_arg],
     );
-    let printed = text(&out);
-    assert!(out.status.success(), "{printed}");
+    let printed = &unsent.printed;
     assert!(!printed.contains("signed here:"), "{printed}");
     let missing: Vec<&str> = printed
         .lines()
@@ -331,33 +257,13 @@ fn register_with_a_nonce_authority_address_and_signer() {
         missing.contains(&f.wallet.pubkey().to_string().as_str()),
         "{printed}"
     );
-    let message = BASE64
-        .decode(field(&printed, "message to sign (base64):"))
-        .unwrap();
-    let blockhash = field(&printed, "blockhash:");
-    let lock_nonce = field(&printed, "lock-nonce:");
-    let wallet_sig = f.wallet.sign_message(&message).to_string();
-    let authority_sig = authority.sign_message(&message).to_string();
 
-    let out = register(
-        &f,
-        &[
-            "--nonce",
-            &nonce_arg,
-            "--nonce-authority",
-            &authority_arg,
-            "--blockhash",
-            &blockhash,
-            "--lock-nonce",
-            &lock_nonce,
-            "--signer",
-            &format!("{}={wallet_sig}", f.wallet.pubkey()),
-            "--signer",
-            &format!("{authority_arg}={authority_sig}"),
-        ],
-    );
+    let out = unsent.send(&[&f.wallet, &authority]);
     assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(field(&text(&out), "registered:"), wallet_sig);
+    assert_eq!(
+        field(&text(&out), "registered:"),
+        unsent.signature(&f.wallet)
+    );
     assert!(f.registry().is_some());
     assert_ne!(f.durable_nonce(&nonce), durable);
 }

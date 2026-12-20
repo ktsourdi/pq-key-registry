@@ -315,14 +315,17 @@ pub fn text(out: &Output) -> String {
     )
 }
 
-/// The value printed after `label` on its line.
-pub fn field(output: &str, label: &str) -> String {
+/// The value printed after `label` on its line, if there is such a line.
+pub fn find_field(output: &str, label: &str) -> Option<String> {
     output
         .lines()
         .find_map(|l| l.strip_prefix(label))
-        .unwrap_or_else(|| panic!("no {label:?} in:\n{output}"))
-        .trim()
-        .to_string()
+        .map(|value| value.trim().to_string())
+}
+
+/// The value printed after `label` on its line.
+pub fn field(output: &str, label: &str) -> String {
+    find_field(output, label).unwrap_or_else(|| panic!("no {label:?} in:\n{output}"))
 }
 
 /// `command` of the wallet, whose lock is under the passphrase, with `extra`
@@ -369,25 +372,79 @@ pub fn close(f: &Fixture, extra: &[&str]) -> Output {
     wallet_command(f, "close", extra)
 }
 
+/// `register`, `update` or `close`.
+pub type WalletCommand = fn(&Fixture, &[&str]) -> Output;
+
+/// A transaction that `--sign-only` built and did not send: what the first
+/// run printed, and the second run, which sends it.
+pub struct Unsent<'a> {
+    f: &'a Fixture,
+    command: WalletCommand,
+    flags: Vec<String>,
+    /// All that the first run printed.
+    pub printed: String,
+    /// The message that the missing signers sign.
+    pub message: Vec<u8>,
+    pub blockhash: String,
+    /// `close` sets no lock, so it prints no nonce.
+    lock_nonce: Option<String>,
+}
+
+/// Runs `command` with `--sign-only` and `flags`, which must succeed.
+pub fn sign_only<'a>(f: &'a Fixture, command: WalletCommand, flags: &[&str]) -> Unsent<'a> {
+    let out = command(f, &[&["--sign-only"], flags].concat());
+    let printed = text(&out);
+    assert!(out.status.success(), "{printed}");
+    Unsent {
+        f,
+        command,
+        flags: flags.iter().map(|flag| flag.to_string()).collect(),
+        message: BASE64
+            .decode(field(&printed, "message to sign (base64):"))
+            .unwrap(),
+        blockhash: field(&printed, "blockhash:"),
+        lock_nonce: find_field(&printed, "lock-nonce:"),
+        printed,
+    }
+}
+
+impl Unsent<'_> {
+    /// The printed nonce of the new lock.
+    pub fn lock_nonce(&self) -> &str {
+        self.lock_nonce.as_deref().expect("no lock-nonce printed")
+    }
+
+    /// The signature of `keypair` on the message, made elsewhere, as a
+    /// hardware wallet makes it.
+    pub fn signature(&self, keypair: &Keypair) -> String {
+        keypair.sign_message(&self.message).to_string()
+    }
+
+    /// The `--signer` value with the signature of `keypair`.
+    pub fn signer(&self, keypair: &Keypair) -> String {
+        format!("{}={}", keypair.pubkey(), self.signature(keypair))
+    }
+
+    /// The second run: the same flags, with the printed blockhash and lock
+    /// nonce and the signatures of `signers`.
+    pub fn send(&self, signers: &[&Keypair]) -> Output {
+        let signers: Vec<String> = signers.iter().map(|keypair| self.signer(keypair)).collect();
+        let mut args: Vec<&str> = self.flags.iter().map(String::as_str).collect();
+        args.extend_from_slice(&["--blockhash", &self.blockhash]);
+        if let Some(lock_nonce) = &self.lock_nonce {
+            args.extend_from_slice(&["--lock-nonce", lock_nonce]);
+        }
+        for signer in &signers {
+            args.extend_from_slice(&["--signer", signer]);
+        }
+        (self.command)(self.f, &args)
+    }
+}
+
 /// Registers the wallet in two steps, as `register.rs` does, and returns the
 /// nonce of its lock.
 pub fn registered(f: &Fixture) -> LockNonce {
-    let printed = text(&register(f, &["--sign-only"]));
-    let message = BASE64
-        .decode(field(&printed, "message to sign (base64):"))
-        .unwrap();
-    let signature = f.wallet.sign_message(&message);
-    let out = register(
-        f,
-        &[
-            "--blockhash",
-            &field(&printed, "blockhash:"),
-            "--lock-nonce",
-            &field(&printed, "lock-nonce:"),
-            "--signer",
-            &format!("{}={signature}", f.wallet.pubkey()),
-        ],
-    );
+    let out = sign_only(f, register, &[]).send(&[&f.wallet]);
     assert!(out.status.success(), "{}", text(&out));
     f.registry().expect("no registry on chain").0.lock_nonce
 }

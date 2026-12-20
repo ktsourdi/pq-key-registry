@@ -101,56 +101,28 @@ fn update_and_close_sign_only_then_signer() {
     f.holder_files();
     registered(&f);
     let (before, deposit) = f.registry().unwrap();
-    let address = f.wallet.pubkey().to_string();
 
-    let printed = text(&update(&f, &["--sign-only"]));
-    let message = BASE64
-        .decode(field(&printed, "message to sign (base64):"))
-        .unwrap();
-    let blockhash = field(&printed, "blockhash:");
-    let nonce = field(&printed, "lock-nonce:").to_string();
-    let signature = f.wallet.sign_message(&message).to_string();
-    let out = update(
-        &f,
-        &[
-            "--blockhash",
-            &blockhash,
-            "--lock-nonce",
-            &nonce,
-            "--signer",
-            &format!("{address}={signature}"),
-        ],
-    );
+    let unsent = sign_only(&f, update, &[]);
+    let out = unsent.send(&[&f.wallet]);
     assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(field(&text(&out), "updated:"), signature);
+    assert_eq!(field(&text(&out), "updated:"), unsent.signature(&f.wallet));
     // The same keys, so the same root; a new lock under the same passphrase,
     // with the printed nonce.
     let (after, _) = f.registry().unwrap();
     assert_eq!(after.root, before.root);
-    assert_eq!(BASE64.encode(after.lock_nonce), nonce);
+    assert_eq!(BASE64.encode(after.lock_nonce), unsent.lock_nonce());
     assert_ne!(after.lock_nonce, before.lock_nonce);
     assert_eq!(after.lock, f.passphrase_lock(&after.lock_nonce));
 
     // An empty account receives the deposit, so its balance is exactly that.
     let destination = Address::new_unique().to_string();
-    let printed = text(&close(&f, &["--sign-only", "--destination", &destination]));
-    assert!(!printed.contains("--lock-nonce"), "{printed}");
-    let message = BASE64
-        .decode(field(&printed, "message to sign (base64):"))
-        .unwrap();
-    let blockhash = field(&printed, "blockhash:");
-    let signature = f.wallet.sign_message(&message).to_string();
-    let out = close(
-        &f,
-        &[
-            "--destination",
-            &destination,
-            "--blockhash",
-            &blockhash,
-            "--signer",
-            &format!("{address}={signature}"),
-        ],
+    let unsent = sign_only(&f, close, &["--destination", &destination]);
+    assert!(
+        !unsent.printed.contains("--lock-nonce"),
+        "{}",
+        unsent.printed
     );
+    let out = unsent.send(&[&f.wallet]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(f.registry().is_none());
     assert_eq!(
