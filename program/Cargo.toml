@@ -21,12 +21,17 @@ wincode = { workspace = true }
 [dev-dependencies]
 # Tests run the compiled program: `cargo build-sbf` first.
 mollusk-svm = { workspace = true }
+mollusk-svm-bencher = { workspace = true }
 solana-account = { workspace = true }
 solana-address = { workspace = true, features = ["atomic"] }
 solana-pq-key-registry-interface = { workspace = true, features = ["alloc"] }
 solana-instruction = { workspace = true }
 solana-program-error = { workspace = true }
 solana-system-interface = { workspace = true }
+
+[[bench]]
+name = "compute_units"
+harness = false
 
 [lints]
 workspace = true

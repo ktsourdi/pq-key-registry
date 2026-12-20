@@ -9,6 +9,7 @@ on:
 env:
   RUST_PACKAGES: "['interface', 'program', 'clients-keys', 'clients-cli-common', 'clients-keys-cli', 'clients-registry-cli']"
   SBPF_PROGRAM_PACKAGES: "['program']"
+  BENCH_PACKAGES: "['program']"
 
 jobs:
   set_env:
@@ -17,6 +18,7 @@ jobs:
     outputs:
       RUST_PACKAGES: ${{ steps.compute.outputs.RUST_PACKAGES }}
       SBPF_PROGRAM_PACKAGES: ${{ steps.compute.outputs.SBPF_PROGRAM_PACKAGES }}
+      BENCH_PACKAGES: ${{ steps.compute.outputs.BENCH_PACKAGES }}
       SOLANA_CLI_VERSION: ${{ steps.compute.outputs.SOLANA_CLI_VERSION }}
       RUST_TOOLCHAIN_NIGHTLY: ${{ steps.compute.outputs.RUST_TOOLCHAIN_NIGHTLY }}
     steps:
@@ -32,6 +34,7 @@ jobs:
         run: |
           echo "RUST_PACKAGES=${{ env.RUST_PACKAGES }}" >> $GITHUB_OUTPUT
           echo "SBPF_PROGRAM_PACKAGES=${{ env.SBPF_PROGRAM_PACKAGES }}" >> $GITHUB_OUTPUT
+          echo "BENCH_PACKAGES=${{ env.BENCH_PACKAGES }}" >> $GITHUB_OUTPUT
           echo "SOLANA_CLI_VERSION=$(make solana-cli-version)" >> "$GITHUB_OUTPUT"
           echo "RUST_TOOLCHAIN_NIGHTLY=$(make rust-toolchain-nightly)" >> "$GITHUB_OUTPUT"
 
@@ -41,6 +44,7 @@ jobs:
     with:
       rust-packages: ${{ needs.set_env.outputs.RUST_PACKAGES }}
       sbpf-program-packages: ${{ needs.set_env.outputs.SBPF_PROGRAM_PACKAGES }}
+      bench-packages: ${{ needs.set_env.outputs.BENCH_PACKAGES }}
       solana-cli-version: ${{ needs.set_env.outputs.SOLANA_CLI_VERSION }}
       clippy-toolchain: ${{ needs.set_env.outputs.RUST_TOOLCHAIN_NIGHTLY }}
       rustfmt-toolchain: ${{ needs.set_env.outputs.RUST_TOOLCHAIN_NIGHTLY }}

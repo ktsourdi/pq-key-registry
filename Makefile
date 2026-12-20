@@ -54,6 +54,11 @@ build-sbf-%:
 test-%:
 	cargo test --release --manifest-path $(call make-path,$*)/Cargo.toml $(ARGS)
 
+# Writes <package>/benches/compute_units.md when compute units change. Needs
+# the program built with `make build-sbf-program` first.
+bench-%:
+	cargo bench --manifest-path $(call make-path,$*)/Cargo.toml $(ARGS)
+
 # The program tests also load a test program that calls the registry through CPI.
 build-sbf-program:
 	cargo build-sbf --manifest-path program/Cargo.toml $(ARGS)

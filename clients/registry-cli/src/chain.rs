@@ -22,6 +22,7 @@ use {
     solana_rpc_client_api::client_error::Error as ClientError,
     solana_signature::Signature,
     solana_signer::Signer,
+    solana_system_interface::{instruction::advance_nonce_account, program as system_program},
     solana_transaction::Transaction,
     solana_transaction_error::TransactionError,
     std::path::PathBuf,
@@ -57,7 +58,9 @@ pub struct SignerArgs {
 /// Signing a transaction in two steps, as with the Solana CLI: the first run
 /// has `--sign-only` and prints what the missing signers sign; the second run
 /// repeats the command with `--blockhash` and one `--signer` per missing
-/// signer, and sends the transaction.
+/// signer, and sends the transaction. A recent blockhash expires after about
+/// 150 slots; with `--nonce` the transaction uses a durable nonce instead and
+/// stays valid until the nonce account is advanced.
 #[derive(Args, Clone, Default)]
 pub struct OfflineArgs {
     /// Build and sign the transaction with the keypairs held here, print the
@@ -65,10 +68,21 @@ pub struct OfflineArgs {
     /// else is written.
     #[arg(long, conflicts_with = "signers")]
     sign_only: bool,
-    /// Blockhash of the transaction. Default: the latest one. Pass the one
+    /// Blockhash of the transaction. Default: the latest one, or with
+    /// `--nonce` the nonce account's durable nonce. Pass the one
     /// `--sign-only` printed, so that the same transaction is rebuilt.
     #[arg(long)]
     blockhash: Option<Hash>,
+    /// Durable nonce account to use instead of a recent blockhash, as with
+    /// the Solana CLI: the transaction advances it in its first instruction
+    /// and stays valid until the account is advanced, not for about 150
+    /// slots. Create one with `solana create-nonce-account`.
+    #[arg(long, value_name = "ADDRESS")]
+    nonce: Option<Address>,
+    /// Authority of the `--nonce` account: a keypair file, or its address if
+    /// it signs elsewhere (then pass its `--signer`). Default: the fee payer.
+    #[arg(long, value_name = "KEYPAIR|ADDRESS", requires = "nonce")]
+    nonce_authority: Option<String>,
     /// `ADDRESS=SIGNATURE` of a signer that signed elsewhere, the signature
     /// in base58; repeatable.
     #[arg(long = "signer", value_name = "ADDRESS=SIGNATURE", value_parser = parse_signer_signature)]
@@ -89,6 +103,59 @@ impl SignerArgs {
     pub fn fee_payer(&self) -> Result<Option<Keypair>, String> {
         self.fee_payer.as_deref().map(read_keypair).transpose()
     }
+
+    /// `--nonce-authority`: the address and, for a keypair file, the keypair;
+    /// `None` if not given (the fee payer is the authority).
+    pub fn nonce_authority(&self) -> Result<Option<(Address, Option<Keypair>)>, String> {
+        let Some(arg) = &self.offline.nonce_authority else {
+            return Ok(None);
+        };
+        let path = std::path::Path::new(arg);
+        if path.exists() {
+            let keypair = read_keypair(path)?;
+            return Ok(Some((keypair.pubkey(), Some(keypair))));
+        }
+        let address = arg.parse().map_err(|_| {
+            format!("--nonce-authority {arg}: neither a keypair file nor an address")
+        })?;
+        Ok(Some((address, None)))
+    }
+}
+
+/// The length of an initialized nonce account (`nonce::versions::Versions`
+/// in `bincode`): version and state tags, then the authority and the
+/// durable nonce, then the fee calculator.
+const NONCE_ACCOUNT_LEN: usize = 80;
+
+/// The authority and the durable nonce of the nonce account `data`.
+fn parse_nonce_account(address: &Address, data: &[u8]) -> Result<(Address, Hash), String> {
+    let tag = |at: usize| {
+        data.get(at..at.saturating_add(4))
+            .map(|b| b == [1, 0, 0, 0])
+    };
+    let key = |at: usize| -> [u8; 32] {
+        data.get(at..at.saturating_add(32))
+            .and_then(|b| b.try_into().ok())
+            .unwrap_or_default()
+    };
+    if data.len() != NONCE_ACCOUNT_LEN {
+        return Err(format!("{address} is not a nonce account"));
+    }
+    // The state first: an uninitialized account is also in the legacy
+    // layout (all zeros), and upgrading it would not help.
+    if tag(4) != Some(true) {
+        return Err(format!("nonce account {address} is not initialized"));
+    }
+    if tag(0) != Some(true) {
+        return Err(format!(
+            "nonce account {address} has the legacy layout, which the runtime no longer \
+             accepts: run `solana upgrade-nonce-account {address}`"
+        ));
+    }
+    Ok((
+        Address::new_from_array(key(8)),
+        Hash::new_from_array(key(40)),
+    ))
 }
 
 /// Who signs a registry transaction. The wallet always must; the fee payer
@@ -99,6 +166,8 @@ pub struct Auth<'a> {
     pub keypair: Option<&'a Keypair>,
     /// The fee payer, if not the wallet.
     pub payer: Option<&'a Keypair>,
+    /// `--nonce-authority`, if given: its address and, if held, its keypair.
+    pub nonce_authority: Option<(Address, Option<&'a Keypair>)>,
     pub offline: &'a OfflineArgs,
 }
 
@@ -109,6 +178,8 @@ pub enum Sent {
     /// signs, in base64; `signed` are the signatures made here.
     SignOnly {
         blockhash: Hash,
+        /// The durable nonce account, if the blockhash is its nonce.
+        nonce: Option<Address>,
         message: String,
         signed: Vec<(Address, Signature)>,
         missing: Vec<Address>,
@@ -208,18 +279,71 @@ impl Client {
         Ok(Some(reg.clone()))
     }
 
+    /// The authority and the durable nonce of the nonce account `address`.
+    fn durable_nonce(&self, address: &Address) -> Result<(Address, Hash), String> {
+        let account = self
+            .rpc
+            .get_account_with_commitment(address, self.rpc.commitment())
+            .map_err(describe)?
+            .value
+            .ok_or_else(|| format!("nonce account {address} does not exist"))?;
+        if account.owner != system_program::ID {
+            return Err(format!("{address} is not a nonce account"));
+        }
+        parse_nonce_account(address, &account.data)
+    }
+
     /// Builds the transaction of `ixs` and signs it with the keypairs `auth`
     /// holds and the `--signer` signatures, which must be valid. With
     /// `--sign-only` it returns the message and the signatures instead of
-    /// sending; otherwise every signature must be there.
+    /// sending; otherwise every signature must be there. With `--nonce` the
+    /// transaction advances the nonce account first and its blockhash is the
+    /// durable nonce.
     fn send(&self, ixs: &[Instruction], auth: &Auth, reveals_unlock: bool) -> Result<Sent, String> {
         let payer = auth.payer.map_or(auth.wallet, |p| p.pubkey());
-        let mut tx = Transaction::new_with_payer(ixs, Some(&payer));
-        let blockhash = match auth.offline.blockhash {
-            Some(h) => h,
-            None => self.rpc.get_latest_blockhash().map_err(describe)?,
+        let mut held: Vec<&Keypair> = auth.payer.into_iter().chain(auth.keypair).collect();
+        let (ixs, blockhash) = match auth.offline.nonce {
+            None => (
+                ixs.to_vec(),
+                match auth.offline.blockhash {
+                    Some(h) => h,
+                    None => self.rpc.get_latest_blockhash().map_err(describe)?,
+                },
+            ),
+            Some(nonce) => {
+                let authority = auth.nonce_authority.map_or(payer, |(a, _)| a);
+                let (on_chain, durable) = self.durable_nonce(&nonce)?;
+                if on_chain != authority {
+                    return Err(format!(
+                        "the authority of nonce account {nonce} is {on_chain}, not \
+                         {authority}: pass it with --nonce-authority"
+                    ));
+                }
+                if let Some(h) = auth.offline.blockhash.filter(|h| *h != durable) {
+                    return Err(format!(
+                        "nonce account {nonce} holds {durable}, not --blockhash {h}: it was \
+                         advanced since the message was signed, so that signature can never \
+                         land. Sign again with --sign-only"
+                    ));
+                }
+                held.extend(auth.nonce_authority.and_then(|(_, k)| k));
+                let advance = advance_nonce_account(&nonce, &authority);
+                (
+                    std::iter::once(advance)
+                        .chain(ixs.iter().cloned())
+                        .collect(),
+                    durable,
+                )
+            }
         };
-        let held: Vec<&Keypair> = auth.payer.into_iter().chain(auth.keypair).collect();
+        let mut seen = Vec::new();
+        held.retain(|k| {
+            let key = k.pubkey();
+            let new = !seen.contains(&key);
+            seen.push(key);
+            new
+        });
+        let mut tx = Transaction::new_with_payer(&ixs, Some(&payer));
         tx.try_partial_sign(&held, blockhash)
             .map_err(|e| format!("signing: {e}"))?;
         let required = usize::from(tx.message.header.num_required_signatures);
@@ -244,6 +368,7 @@ impl Client {
                 signers.partition(|(_, sig)| **sig != Signature::default());
             return Ok(Sent::SignOnly {
                 blockhash,
+                nonce: auth.offline.nonce,
                 message: BASE64.encode(&data),
                 signed: signed.into_iter().map(|(k, s)| (*k, *s)).collect(),
                 missing: missing.into_iter().map(|(k, _)| *k).collect(),
@@ -257,16 +382,31 @@ impl Client {
                          `--sign-only`, and pass `--signer {key}=SIGNATURE`"
                     )
                 } else {
+                    let advanced = match auth.offline.nonce {
+                        Some(nonce) if auth.offline.blockhash.is_none() => format!(
+                            " Or nonce account {nonce} was advanced since, and the signed \
+                             message can never land: pass the printed `--blockhash` to \
+                             check, or sign again with `--sign-only`."
+                        ),
+                        _ => String::new(),
+                    };
                     format!(
                         "invalid signature of {key}: it must sign the message of the \
                          `--sign-only` run, so repeat that command with the same flags and \
                          with its `--blockhash` and `--lock-nonce`. (The registry's balance \
-                         must also be unchanged since.)"
+                         must also be unchanged since.){advanced}"
                     )
                 });
             }
         }
         self.send_and_confirm_transaction(&tx).map_err(|e| {
+            let e = match auth.offline.nonce {
+                Some(nonce) => format!(
+                    "{e}\nIf the transaction did not land, it still can for as long as nonce \
+                     account {nonce} is not advanced. To cancel it: `solana new-nonce {nonce}`"
+                ),
+                None => e,
+            };
             if reveals_unlock {
                 format!("{e}\n{UNLOCK_REVEALED}")
             } else {
@@ -342,6 +482,41 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A nonce account is read only in the current, initialized layout.
+    #[test]
+    fn nonce_account_layout() {
+        let address = Address::new_unique();
+        let mut data = vec![0u8; NONCE_ACCOUNT_LEN];
+        data[0] = 1;
+        data[4] = 1;
+        data[8..40].copy_from_slice(&[3; 32]);
+        data[40..72].copy_from_slice(&[9; 32]);
+        assert_eq!(
+            parse_nonce_account(&address, &data),
+            Ok((
+                Address::new_from_array([3; 32]),
+                Hash::new_from_array([9; 32])
+            ))
+        );
+        let mut legacy = data.clone();
+        legacy[0] = 0;
+        assert!(parse_nonce_account(&address, &legacy)
+            .unwrap_err()
+            .contains("legacy"));
+        let mut uninitialized = data.clone();
+        uninitialized[4] = 0;
+        assert!(parse_nonce_account(&address, &uninitialized)
+            .unwrap_err()
+            .contains("not initialized"));
+        // All zeros is the legacy layout too, but not initialized is what
+        // matters.
+        let zeros = [0u8; NONCE_ACCOUNT_LEN];
+        assert!(parse_nonce_account(&address, &zeros)
+            .unwrap_err()
+            .contains("not initialized"));
+        assert!(parse_nonce_account(&address, &data[..79]).is_err());
+    }
 
     /// Registry error codes are named only for the registry's instructions.
     #[test]

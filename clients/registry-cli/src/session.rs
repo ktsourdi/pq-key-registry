@@ -21,6 +21,8 @@ pub(crate) struct Session {
     /// The wallet's seed; `None` if this tool cannot read it.
     pub(crate) seed: Option<WalletSeed>,
     pub(crate) payer: Option<Keypair>,
+    /// `--nonce-authority`: its address and, for a keypair file, the keypair.
+    nonce_authority: Option<(Address, Option<Keypair>)>,
     offline: OfflineArgs,
 }
 
@@ -35,6 +37,7 @@ impl Session {
         let (address, keypair) = wallet.load()?;
         let seed = keypair.as_ref().map(WalletSeed::from_keypair);
         let payer = signer.fee_payer()?;
+        let nonce_authority = signer.nonce_authority()?;
         let client = Client::new(net)?;
         vprintln!("wallet:   {address}");
         vprintln!("registry: {}", client.registry_address(&address));
@@ -44,6 +47,7 @@ impl Session {
             keypair,
             seed,
             payer,
+            nonce_authority,
             offline: signer.offline.clone(),
         })
     }
@@ -53,6 +57,10 @@ impl Session {
             wallet: self.wallet,
             keypair: self.keypair.as_ref(),
             payer: self.payer.as_ref(),
+            nonce_authority: self
+                .nonce_authority
+                .as_ref()
+                .map(|(address, keypair)| (*address, keypair.as_ref())),
             offline: &self.offline,
         }
     }
@@ -87,12 +95,16 @@ pub(crate) fn report(sent: Sent, kind: Kind, done: &str, nonce: Option<&LockNonc
         }
         Sent::SignOnly {
             blockhash,
+            nonce: durable,
             message,
             signed,
             missing,
         } => {
             println!("not sent (--sign-only)");
             println!("blockhash: {blockhash}");
+            if let Some(account) = durable {
+                println!("nonce account: {account}");
+            }
             println!("message to sign (base64): {message}");
             let rerun_flags = nonce.map_or_else(String::new, |n| {
                 let n = encode_base64(n);
@@ -105,11 +117,21 @@ pub(crate) fn report(sent: Sent, kind: Kind, done: &str, nonce: Option<&LockNonc
             for key in &missing {
                 println!("missing: {key}");
             }
+            let when = match durable {
+                Some(_) => "Then, at any time until the nonce account is advanced,",
+                None => "Then, within 30 seconds,",
+            };
             println!(
-                "Sign the message with each missing signer. Then, within 30 seconds, run the \
-                 same command again without --sign-only, with `--blockhash {blockhash}{rerun_flags}` and \
-                 one `--signer ADDRESS=SIGNATURE` (base58) per missing signer."
+                "Sign the message with each missing signer. {when} run the same command again \
+                 without --sign-only, with `--blockhash {blockhash}{rerun_flags}` and one \
+                 `--signer ADDRESS=SIGNATURE` (base58) per missing signer."
             );
+            if let Some(account) = durable {
+                println!(
+                    "To cancel the signed transaction, advance the nonce account: \
+                     `solana new-nonce {account}`"
+                );
+            }
             if kind.reveals_unlock() {
                 println!(
                     "warning: this transaction contains the current unlock. Keep the message \

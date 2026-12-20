@@ -19,7 +19,7 @@ new_keypair wallet.json
 fund wallet.json
 
 step "Make an ML-DSA-44 key: mldsa44.pk, mldsa44.sig (and the secret, mldsa44.sk)"
-run "$KEYGEN" new-key --scheme 0x0101 --out mldsa44
+run "$KEYGEN" new-key --scheme 0x0101 --out mldsa44 --self-check-signature
 
 step "Register it for the wallet's address"
 run "$CLI" register --keypair wallet.json "${NET[@]}" \

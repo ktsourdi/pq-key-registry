@@ -20,7 +20,7 @@ Commands:
   root            Self-check every key and print the resulting root. With `--key-file`, also write the public keys; with `--secret-dir`, the secrets
   self-check      Self-check every key and compare against an expected root
   check-key-file  Check a key file offline: rebuild the root from its keys. Needs no secret
-  new-key         Make a key pair from fresh randomness, outside any wallet, to commit with `--import-key`. Writes `PREFIX.pk` (public key), `PREFIX.sig` (its signature of the self-check message) and `PREFIX.sk` (the secret key), in base64. The wallet's backup does not cover it: keep `PREFIX.sk`
+  new-key         Make a key pair from fresh randomness, outside any wallet. Writes `PREFIX.pk` (public key) and `PREFIX.sk` (the secret key), in base64. The wallet's backup does not cover it: keep `PREFIX.sk`
   sign            Sign a message with a secret key made by `new-key`, and print the signature in base64
   verify          Check a signature against a public key, offline: the self-check signature that `--import-key` needs, or a signature of a file. Prints `ok`, or fails
   help            Print this message or the help of the given subcommand(s)
@@ -190,15 +190,16 @@ Options:
 ### new-key
 
 ```text
-Make a key pair from fresh randomness, outside any wallet, to commit with `--import-key`. Writes `PREFIX.pk` (public key), `PREFIX.sig` (its signature of the self-check message) and `PREFIX.sk` (the secret key), in base64. The wallet's backup does not cover it: keep `PREFIX.sk`
+Make a key pair from fresh randomness, outside any wallet. Writes `PREFIX.pk` (public key) and `PREFIX.sk` (the secret key), in base64. The wallet's backup does not cover it: keep `PREFIX.sk`
 
 Usage: solana-pq-keys new-key [OPTIONS] --scheme <SCHEME> --out <OUT>
 
 Options:
-      --scheme <SCHEME>  Signature scheme ID in hex, see `schemes`
-  -v, --verbose          Also print the progress of the self-check
-      --out <OUT>        Path prefix of the three files. Never overwrites
-  -h, --help             Print help
+      --scheme <SCHEME>       Signature scheme ID in hex, see `schemes`
+  -v, --verbose               Also print the progress of the self-check
+      --out <OUT>             Path prefix of the files. Never overwrites
+      --self-check-signature  Also write `PREFIX.sig`, the key's base64 signature of the self-check message, which `--import-key` needs
+  -h, --help                  Print help
 ```
 
 ### sign
@@ -206,13 +207,13 @@ Options:
 ```text
 Sign a message with a secret key made by `new-key`, and print the signature in base64
 
-Usage: solana-pq-keys sign [OPTIONS] --scheme <SCHEME> --secret-key <SECRET_KEY>
+Usage: solana-pq-keys sign [OPTIONS] --scheme <SCHEME> --secret-key <SECRET_KEY> <--message <MESSAGE>|--self-check>
 
 Options:
       --scheme <SCHEME>          Signature scheme ID in hex, see `schemes`
   -v, --verbose                  Also print the progress of the self-check
       --secret-key <SECRET_KEY>  File with the base64 secret key
-      --message <MESSAGE>        File with the message to sign, as raw bytes
+      --message <MESSAGE>        File with the message to sign, in base64 on one line, as `base64 -w0` writes it
       --self-check               Sign the self-check message instead of a file
   -h, --help                     Print help
 ```
@@ -222,14 +223,15 @@ Options:
 ```text
 Check a signature against a public key, offline: the self-check signature that `--import-key` needs, or a signature of a file. Prints `ok`, or fails
 
-Usage: solana-pq-keys verify [OPTIONS] --scheme <SCHEME> --public-key <PUBLIC_KEY> --signature <SIGNATURE>
+Usage: solana-pq-keys verify [OPTIONS] --scheme <SCHEME> --public-key <PUBLIC_KEY> --signature <SIGNATURE> <--message <MESSAGE>|--self-check>
 
 Options:
       --scheme <SCHEME>          Signature scheme ID in hex, see `schemes`
   -v, --verbose                  Also print the progress of the self-check
       --public-key <PUBLIC_KEY>  File with the base64 public key
       --signature <SIGNATURE>    File with the base64 signature
-      --message <MESSAGE>        File with the signed message, as raw bytes. Default: the self-check message
+      --message <MESSAGE>        File with the signed message, in base64 on one line, as `base64 -w0` writes it
+      --self-check               Check a signature of the self-check message instead of a file
   -h, --help                     Print help
 ```
 
@@ -330,7 +332,13 @@ Signing:
           Build and sign the transaction with the keypairs held here, print the blockhash, the message and the signatures, and do not send it. Nothing else is written
 
       --blockhash <BLOCKHASH>
-          Blockhash of the transaction. Default: the latest one. Pass the one `--sign-only` printed, so that the same transaction is rebuilt
+          Blockhash of the transaction. Default: the latest one, or with `--nonce` the nonce account's durable nonce. Pass the one `--sign-only` printed, so that the same transaction is rebuilt
+
+      --nonce <ADDRESS>
+          Durable nonce account to use instead of a recent blockhash, as with the Solana CLI: the transaction advances it in its first instruction and stays valid until the account is advanced, not for about 150 slots. Create one with `solana create-nonce-account`
+
+      --nonce-authority <KEYPAIR|ADDRESS>
+          Authority of the `--nonce` account: a keypair file, or its address if it signs elsewhere (then pass its `--signer`). Default: the fee payer
 
       --signer <ADDRESS=SIGNATURE>
           `ADDRESS=SIGNATURE` of a signer that signed elsewhere, the signature in base58; repeatable
@@ -340,7 +348,7 @@ Lock:
           Derive the lock from a passphrase: `ASK` asks for it on the terminal, anything else is a file whose first line is read (only you can read it). It must have real entropy (see docs/PROTOCOL.md, "Passphrase lock"): the lock is public, so it can be guessed against offline
 
       --lock-nonce <LOCK_NONCE>
-          The nonce of the new update lock, base64, as `--sign-only` printed it, to rebuild the same transaction. Needs `--blockhash`, which limits it to a short window. Default: a fresh random one. Never use a nonce that an earlier transaction has used: its unlock is public
+          The nonce of the new update lock (16 bytes, base64, not a durable nonce), as `--sign-only` printed it, to rebuild the same transaction. Needs the `--blockhash` printed with it, which bounds its use: a recent blockhash expires, and with `--nonce` the nonce account must still hold it. Default: a fresh random one. Never use a lock nonce that an earlier transaction has used: its unlock is public
 ```
 
 ### update
@@ -416,7 +424,13 @@ Signing:
           Build and sign the transaction with the keypairs held here, print the blockhash, the message and the signatures, and do not send it. Nothing else is written
 
       --blockhash <BLOCKHASH>
-          Blockhash of the transaction. Default: the latest one. Pass the one `--sign-only` printed, so that the same transaction is rebuilt
+          Blockhash of the transaction. Default: the latest one, or with `--nonce` the nonce account's durable nonce. Pass the one `--sign-only` printed, so that the same transaction is rebuilt
+
+      --nonce <ADDRESS>
+          Durable nonce account to use instead of a recent blockhash, as with the Solana CLI: the transaction advances it in its first instruction and stays valid until the account is advanced, not for about 150 slots. Create one with `solana create-nonce-account`
+
+      --nonce-authority <KEYPAIR|ADDRESS>
+          Authority of the `--nonce` account: a keypair file, or its address if it signs elsewhere (then pass its `--signer`). Default: the fee payer
 
       --signer <ADDRESS=SIGNATURE>
           `ADDRESS=SIGNATURE` of a signer that signed elsewhere, the signature in base58; repeatable
@@ -426,7 +440,7 @@ Lock:
           Derive the lock from a passphrase: `ASK` asks for it on the terminal, anything else is a file whose first line is read (only you can read it). It must have real entropy (see docs/PROTOCOL.md, "Passphrase lock"): the lock is public, so it can be guessed against offline
 
       --lock-nonce <LOCK_NONCE>
-          The nonce of the new update lock, base64, as `--sign-only` printed it, to rebuild the same transaction. Needs `--blockhash`, which limits it to a short window. Default: a fresh random one. Never use a nonce that an earlier transaction has used: its unlock is public
+          The nonce of the new update lock (16 bytes, base64, not a durable nonce), as `--sign-only` printed it, to rebuild the same transaction. Needs the `--blockhash` printed with it, which bounds its use: a recent blockhash expires, and with `--nonce` the nonce account must still hold it. Default: a fresh random one. Never use a lock nonce that an earlier transaction has used: its unlock is public
 
       --new-lock-passphrase <ASK|FILE>
           Set the lock of a new passphrase, in place of the current lock: `ASK` asks for it twice on the terminal, anything else is a file to read. The current lock is still opened as usual, so this also moves a seed-derived lock to a passphrase
@@ -460,11 +474,20 @@ Wallet:
           Account index of the derivation path, with `--mnemonic` [default: 0]
 
 Signing:
-      --fee-payer <FEE_PAYER>       Keypair file that pays the fees and, for `register`, the rent deposit. Default: the wallet
-      --sign-only                   Build and sign the transaction with the keypairs held here, print the blockhash, the message and the signatures, and do not send it. Nothing else is written
-      --blockhash <BLOCKHASH>       Blockhash of the transaction. Default: the latest one. Pass the one `--sign-only` printed, so that the same transaction is rebuilt
-      --signer <ADDRESS=SIGNATURE>  `ADDRESS=SIGNATURE` of a signer that signed elsewhere, the signature in base58; repeatable
-      --destination <DESTINATION>   Where the rent deposit goes. Default: the wallet
+      --fee-payer <FEE_PAYER>
+          Keypair file that pays the fees and, for `register`, the rent deposit. Default: the wallet
+      --sign-only
+          Build and sign the transaction with the keypairs held here, print the blockhash, the message and the signatures, and do not send it. Nothing else is written
+      --blockhash <BLOCKHASH>
+          Blockhash of the transaction. Default: the latest one, or with `--nonce` the nonce account's durable nonce. Pass the one `--sign-only` printed, so that the same transaction is rebuilt
+      --nonce <ADDRESS>
+          Durable nonce account to use instead of a recent blockhash, as with the Solana CLI: the transaction advances it in its first instruction and stays valid until the account is advanced, not for about 150 slots. Create one with `solana create-nonce-account`
+      --nonce-authority <KEYPAIR|ADDRESS>
+          Authority of the `--nonce` account: a keypair file, or its address if it signs elsewhere (then pass its `--signer`). Default: the fee payer
+      --signer <ADDRESS=SIGNATURE>
+          `ADDRESS=SIGNATURE` of a signer that signed elsewhere, the signature in base58; repeatable
+      --destination <DESTINATION>
+          Where the rent deposit goes. Default: the wallet
 
 Lock:
       --lock-passphrase <ASK|FILE>  Derive the lock from a passphrase: `ASK` asks for it on the terminal, anything else is a file whose first line is read (only you can read it). It must have real entropy (see docs/PROTOCOL.md, "Passphrase lock"): the lock is public, so it can be guessed against offline

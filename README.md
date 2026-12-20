@@ -37,8 +37,9 @@ root, and the on-chain registry.
 2. **Before Q-day.** The wallet registers the root in its registry account,
    authorized by its ed25519 signature, together with an update lock. It can
    replace the root or close the account at any time, by revealing the
-   lock's secret, which only the wallet seed (or the lock passphrase) can derive. The account costs a
-   refundable deposit of about 0.0017 SOL.
+   lock's secret, which only the wallet seed (or the lock passphrase) can
+   derive. The account costs a refundable deposit, the rent-exempt minimum
+   for 114 bytes (623,150 lamports, about 0.00062 SOL, on 2026-12-11).
 3. **Q-day (not this repository).** The cluster halts and restores registry
    state from a snapshot. A forged ed25519 signature cannot open the update
    lock, so a wallet that registered before the attack keeps its root in
@@ -211,8 +212,7 @@ examples/a-imported-keys.sh                          # end to end on a local val
   encrypt them yourself, for example with [age](https://age-encryption.org)
   (`age -p -o <SCHEME>-<INDEX>.sk.age <SCHEME>-<INDEX>.sk`, then delete the plaintext) or
   `gpg --symmetric <SCHEME>-<INDEX>.sk`.
-- Signing through a hardware wallet directly (for example `usb://ledger`) and
-  durable nonces, so the offline signature does not race the blockhash.
+- Signing through a hardware wallet directly (for example `usb://ledger`).
 
 ## License
 
