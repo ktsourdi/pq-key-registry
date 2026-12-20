@@ -63,7 +63,6 @@ fn a_missing_signature_is_not_reported_as_a_revealed_unlock() {
 fn signer_refuses_an_address_that_is_already_signed() {
     let f = Fixture::new("dup");
     f.holder_files();
-    let key_file = f.path("keys.json");
     let payer = Keypair::new();
     write_keypair_file(&payer, f.path("payer.json")).unwrap();
     let fee_payer = f.path("payer.json").display().to_string();
@@ -72,7 +71,6 @@ fn signer_refuses_an_address_that_is_already_signed() {
 
     let out = register(
         &f,
-        &key_file,
         &[
             "--fee-payer",
             &fee_payer,
@@ -88,7 +86,6 @@ fn signer_refuses_an_address_that_is_already_signed() {
     let twice = format!("{wallet}={sig}");
     let out = register(
         &f,
-        &key_file,
         &["--blockhash", &hash, "--signer", &twice, "--signer", &twice],
     );
     assert!(text(&out).contains("given twice"), "{}", text(&out));

@@ -20,15 +20,15 @@ use {
 fn register_without_the_seed_then_sign_only_and_signer() {
     let f = Fixture::new("ok");
     f.holder_files();
-    let key_file = f.path("keys.json");
+    let key_file = f.key_file();
     let address = f.wallet.pubkey().to_string();
 
     // Nothing can be sent: the wallet's signature is missing.
-    let out = register(&f, &key_file, &[]);
+    let out = register(&f, &[]);
     assert!(!out.status.success());
     assert!(text(&out).contains("--sign-only"), "{}", text(&out));
 
-    let out = register(&f, &key_file, &["--sign-only"]);
+    let out = register(&f, &["--sign-only"]);
     let printed = text(&out);
     assert!(out.status.success(), "{printed}");
     assert!(printed.contains("not sent"), "{printed}");
@@ -52,7 +52,6 @@ fn register_without_the_seed_then_sign_only_and_signer() {
     let signature = f.wallet.sign_message(&message).to_string();
     let out = register(
         &f,
-        &key_file,
         &[
             "--blockhash",
             &blockhash,
@@ -89,8 +88,7 @@ fn register_without_the_seed_then_sign_only_and_signer() {
 fn signer_refuses_a_signature_of_another_key() {
     let f = Fixture::new("bad");
     f.holder_files();
-    let key_file = f.path("keys.json");
-    let printed = text(&register(&f, &key_file, &["--sign-only"]));
+    let printed = text(&register(&f, &["--sign-only"]));
     let message = BASE64
         .decode(field(&printed, "message to sign (base64):"))
         .unwrap();
@@ -100,7 +98,6 @@ fn signer_refuses_a_signature_of_another_key() {
     let forged = Keypair::new().sign_message(&message).to_string();
     let out = register(
         &f,
-        &key_file,
         &[
             "--blockhash",
             &blockhash,
@@ -111,14 +108,13 @@ fn signer_refuses_a_signature_of_another_key() {
     assert!(!out.status.success());
     assert!(text(&out).contains("invalid signature"), "{}", text(&out));
     // Without a signature at all, the hint is another one.
-    let out = register(&f, &key_file, &["--blockhash", &blockhash]);
+    let out = register(&f, &["--blockhash", &blockhash]);
     assert!(text(&out).contains("missing signature"), "{}", text(&out));
     // Not a required signer.
     let other = Address::new_unique();
     let sig = f.wallet.sign_message(&message).to_string();
     let out = register(
         &f,
-        &key_file,
         &[
             "--blockhash",
             &blockhash,
@@ -134,7 +130,6 @@ fn signer_refuses_a_signature_of_another_key() {
     // A signature made for another blockhash does not fit.
     let out = register(
         &f,
-        &key_file,
         &[
             "--blockhash",
             &Address::new_unique().to_string(),

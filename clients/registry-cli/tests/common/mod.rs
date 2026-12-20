@@ -181,6 +181,11 @@ impl Fixture {
         self.dir.join(name)
     }
 
+    /// Where `register` writes the key file.
+    pub fn key_file(&self) -> PathBuf {
+        self.path("keys.json")
+    }
+
     /// The imported key's holder makes the key and its self-check signature
     /// (`key.pk`, `key.sig`); the wallet's keypair is written for `wallet_sign`,
     /// which stands in for the hardware wallet. Both stand-ins live here, not
@@ -320,44 +325,60 @@ pub fn field(output: &str, label: &str) -> String {
         .to_string()
 }
 
-/// `register` of the wallet with `extra` arguments, such as `--sign-only`.
-pub fn register(f: &Fixture, key_file: &Path, extra: &[&str]) -> Output {
+/// `command` of the wallet, whose lock is under the passphrase, with `extra`
+/// arguments. `register` and `update` take the imported key, and `register`
+/// writes the key file.
+fn wallet_command(f: &Fixture, command: &str, extra: &[&str]) -> Output {
     let address = f.wallet.pubkey().to_string();
+    let pass = f.path("pass").display().to_string();
     let import = format!(
         "0x0101:0:{}:{}",
         f.path("key.pk").display(),
         f.path("key.sig").display()
     );
-    let pass = f.path("pass").display().to_string();
+    let key_file = f.key_file().display().to_string();
     let mut args = vec![
-        "register",
+        command,
         "--wallet-address",
         &address,
-        "--keys",
-        "0x0101=1",
-        "--import-key",
-        &import,
         "--lock-passphrase",
         &pass,
-        "--key-file",
-        key_file.to_str().unwrap(),
     ];
+    if command != "close" {
+        args.extend_from_slice(&["--keys", "0x0101=1", "--import-key", &import]);
+    }
+    if command == "register" {
+        args.extend_from_slice(&["--key-file", &key_file]);
+    }
     args.extend_from_slice(extra);
     f.cli(&args)
+}
+
+/// `register` of the wallet with `extra` arguments, such as `--sign-only`.
+pub fn register(f: &Fixture, extra: &[&str]) -> Output {
+    wallet_command(f, "register", extra)
+}
+
+/// `update` of the wallet to the imported key, with `extra` arguments.
+pub fn update(f: &Fixture, extra: &[&str]) -> Output {
+    wallet_command(f, "update", extra)
+}
+
+/// `close` of the wallet, with `extra` arguments.
+pub fn close(f: &Fixture, extra: &[&str]) -> Output {
+    wallet_command(f, "close", extra)
 }
 
 /// Registers the wallet in two steps, as `register.rs` does, and returns the
 /// nonce of its lock.
 pub fn registered(f: &Fixture) -> LockNonce {
-    let key_file = f.path("keys.json");
-    let printed = text(&register(f, &key_file, &["--sign-only"]));
+    let printed = text(&register(f, &["--sign-only"]));
     let message = BASE64
         .decode(field(&printed, "message to sign (base64):"))
         .unwrap();
     let signature = f.wallet.sign_message(&message);
     let out = register(
         f,
-        &key_file,
         &[
             "--blockhash",
             &field(&printed, "blockhash:"),
@@ -369,43 +390,4 @@ pub fn registered(f: &Fixture) -> LockNonce {
     );
     assert!(out.status.success(), "{}", text(&out));
     f.registry().expect("no registry on chain").0.lock_nonce
-}
-
-/// `update` of the wallet to the imported key, with `extra` arguments.
-pub fn update(f: &Fixture, extra: &[&str]) -> Output {
-    let address = f.wallet.pubkey().to_string();
-    let import = format!(
-        "0x0101:0:{}:{}",
-        f.path("key.pk").display(),
-        f.path("key.sig").display()
-    );
-    let pass = f.path("pass").display().to_string();
-    let mut args = vec![
-        "update",
-        "--wallet-address",
-        &address,
-        "--keys",
-        "0x0101=1",
-        "--import-key",
-        &import,
-        "--lock-passphrase",
-        &pass,
-    ];
-    args.extend_from_slice(extra);
-    f.cli(&args)
-}
-
-/// `close` of the wallet, with `extra` arguments.
-pub fn close(f: &Fixture, extra: &[&str]) -> Output {
-    let address = f.wallet.pubkey().to_string();
-    let pass = f.path("pass").display().to_string();
-    let mut args = vec![
-        "close",
-        "--wallet-address",
-        &address,
-        "--lock-passphrase",
-        &pass,
-    ];
-    args.extend_from_slice(extra);
-    f.cli(&args)
 }

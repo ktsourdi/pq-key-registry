@@ -170,7 +170,6 @@ fn a_failed_send_with_a_durable_nonce_says_how_to_cancel() {
 fn register_with_a_nonce_authority_keypair() {
     let f = Fixture::new("nonce-authority");
     f.holder_files();
-    let key_file = f.path("keys.json");
     let authority = Keypair::new();
     write_keypair_file(&authority, f.path("authority.json")).unwrap();
     let nonce = f.nonce_account(&authority.pubkey());
@@ -179,7 +178,6 @@ fn register_with_a_nonce_authority_keypair() {
 
     let out = register(
         &f,
-        &key_file,
         &[
             "--sign-only",
             "--nonce",
@@ -203,7 +201,6 @@ fn register_with_a_nonce_authority_keypair() {
     let lock_nonce = field(&printed, "lock-nonce:");
     let out = register(
         &f,
-        &key_file,
         &[
             "--nonce",
             &nonce.to_string(),
@@ -305,7 +302,6 @@ fn an_advanced_nonce_without_blockhash_is_named_in_the_error() {
 fn register_with_a_nonce_authority_address_and_signer() {
     let f = Fixture::new("nonce-authority-address");
     f.holder_files();
-    let key_file = f.path("keys.json");
     let authority = Keypair::new();
     let nonce = f.nonce_account(&authority.pubkey());
     let durable = f.durable_nonce(&nonce);
@@ -314,7 +310,6 @@ fn register_with_a_nonce_authority_address_and_signer() {
 
     let out = register(
         &f,
-        &key_file,
         &[
             "--sign-only",
             "--nonce",
@@ -346,7 +341,6 @@ fn register_with_a_nonce_authority_address_and_signer() {
 
     let out = register(
         &f,
-        &key_file,
         &[
             "--nonce",
             &nonce_arg,
