@@ -42,14 +42,14 @@ impl SecretFormat {
 pub struct KeyArgs {
     #[command(flatten)]
     pub wallet: WalletArgs,
-    /// Keys to commit: comma-separated `scheme_id=count`, IDs in hex
-    /// (e.g. `0x0101=1,0x0301=4`). Defaults to one ML-DSA-44, one
-    /// FN-DSA-R3-512 and one SLH-DSA-SHA2-128s key. Back up a non-default value
-    /// with the wallet: it is needed to rebuild the root.
+    /// Schemes to commit a key of: comma-separated scheme IDs in hex, each at
+    /// most once, ML-DSA-44 (`0x0101`) among them (e.g. `0x0101,0x0301`).
+    /// Defaults to ML-DSA-44, FN-DSA-R3-512 and SLH-DSA-SHA2-128s. Back up a
+    /// non-default value with the wallet: it is needed to rebuild the root.
     #[arg(long, default_value_t = KeySet::default(), help_heading = "Keys")]
     pub keys: KeySet,
     /// Commit a key generated elsewhere instead of deriving it, as
-    /// `SCHEME_ID:KEY_INDEX:PUBLIC_KEY_FILE:SIGNATURE_FILE`; repeatable. For
+    /// `SCHEME_ID:PUBLIC_KEY_FILE:SIGNATURE_FILE`; repeatable. For
     /// advanced use only: the wallet backup does not cover it, so keep the
     /// key file. See docs/PROTOCOL.md, "Imported keys".
     #[arg(long = "import-key", value_name = "SPEC", help_heading = "Keys")]
@@ -60,7 +60,7 @@ pub struct KeyArgs {
     #[arg(long, help_heading = "Keys")]
     pub key_file: Option<PathBuf>,
     /// Also write the secret of every derived key to this directory, one
-    /// base64 file `SCHEME-INDEX.seed` or `.sk` each (see `--secret-format`),
+    /// base64 file `SCHEME.seed` or `.sk` each (see `--secret-format`),
     /// so a key can be used without the wallet seed. Created owner-only; never
     /// overwrites. Imported keys are skipped: this tool never held them. These
     /// files are secrets: whoever reads one can sign with that key.
@@ -100,7 +100,7 @@ impl KeyArgs {
                 dir.display()
             ));
         }
-        let schemes: Vec<SchemeId> = self.keys.entries().map(|(s, _)| s).collect();
+        let schemes: Vec<SchemeId> = self.keys.schemes().collect();
         kat::check(&RustCryptoBackend, &schemes).map_err(|e| e.to_string())?;
         if verbose {
             eprintln!("self-checking {} keys ({})...", self.keys.len(), self.keys);
@@ -125,32 +125,26 @@ impl KeyArgs {
         Ok(c)
     }
 
-    /// The `(scheme, key index)` of every key this tool derives: all of the
-    /// key set but the imported ones.
-    fn committed_names(&self) -> Result<Vec<(SchemeId, u16)>, String> {
-        let imported = self
-            .import_keys
-            .iter()
-            .map(|i| (i.scheme, i.key_index))
-            .collect::<Vec<_>>();
-        Ok(self
-            .keys
-            .leaves()
-            .map(|(_, scheme, k)| (scheme, k))
-            .filter(|key| !imported.contains(key))
-            .collect())
+    /// The scheme of every key this tool derives: all of the key set but the
+    /// imported ones.
+    fn derived_schemes(&self) -> Vec<SchemeId> {
+        self.keys
+            .schemes()
+            .filter(|s| !self.import_keys.iter().any(|i| i.scheme == *s))
+            .collect()
     }
 
-    /// The file of each key of `names` under `--secret-dir`; none without it.
-    fn secret_files(&self, names: &[(SchemeId, u16)]) -> Vec<PathBuf> {
+    /// The file of the key of each of `schemes` under `--secret-dir`; none
+    /// without it.
+    fn secret_files(&self, schemes: &[SchemeId]) -> Vec<PathBuf> {
         let Some(dir) = &self.secret_dir else {
             return Vec::new();
         };
-        names
+        schemes
             .iter()
-            .map(|(scheme, k)| {
+            .map(|scheme| {
                 dir.join(format!(
-                    "{}-{k}.{}",
+                    "{}.{}",
                     scheme.name(),
                     self.secret_format.extension()
                 ))
@@ -170,8 +164,8 @@ impl KeyArgs {
         let Some(dir) = &self.secret_dir else {
             return Ok(());
         };
-        let names = self.committed_names()?;
-        if names.is_empty() {
+        let schemes = self.derived_schemes();
+        if schemes.is_empty() {
             return Ok(());
         }
         let seed = seed.ok_or("--secret-dir needs the wallet seed to derive the keys from")?;
@@ -182,8 +176,8 @@ impl KeyArgs {
         builder
             .create(dir)
             .map_err(|e| format!("{}: {e}", dir.display()))?;
-        for ((scheme, k), path) in names.iter().zip(self.secret_files(&names)) {
-            let keygen_seed = seed.keygen_seed(*scheme, *k);
+        for (scheme, path) in schemes.iter().zip(self.secret_files(&schemes)) {
+            let keygen_seed = seed.keygen_seed(*scheme);
             let secret = match self.secret_format {
                 SecretFormat::Seed => keygen_seed,
                 SecretFormat::SecretKey => {
@@ -197,7 +191,7 @@ impl KeyArgs {
             create_private(&path, text.as_bytes())
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         }
-        eprintln!("wrote {} secret files to {}", names.len(), dir.display());
+        eprintln!("wrote {} secret files to {}", schemes.len(), dir.display());
         Ok(())
     }
 
@@ -261,7 +255,7 @@ mod tests {
                 "--mnemonic",
                 words.to_str().unwrap(),
                 "--keys",
-                "0x0101=2",
+                "0x0101,0x0201",
                 "--secret-dir",
                 base.join(dir).to_str().unwrap(),
                 "--secret-format",
@@ -280,9 +274,9 @@ mod tests {
         };
         let c = run(&args("seed", "seeds"));
         run(&args("secret-key", "sks"));
-        for (k, key) in c.keys.iter().enumerate() {
+        for key in &c.keys {
             let read = |dir: &str, ext: &str| {
-                let path = base.join(dir).join(format!("MlDsa44-{k}.{ext}"));
+                let path = base.join(dir).join(format!("{}.{ext}", key.scheme.name()));
                 #[cfg(unix)]
                 assert_eq!(
                     std::os::unix::fs::PermissionsExt::mode(
@@ -293,7 +287,7 @@ mod tests {
                 decode_base64(fs::read_to_string(path).unwrap().trim()).unwrap()
             };
             let seed = read("seeds", "seed");
-            assert_eq!(seed.len(), 32);
+            assert_eq!(seed.len(), key.scheme.keygen_seed_len());
             let kp = RustCryptoBackend
                 .keypair_from_seed(key.scheme, &seed)
                 .unwrap();

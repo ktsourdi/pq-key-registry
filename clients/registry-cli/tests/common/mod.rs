@@ -243,7 +243,7 @@ pub fn field(output: &str, label: &str) -> String {
 pub fn register(f: &Fixture, key_file: &Path, extra: &[&str]) -> Output {
     let address = f.wallet.pubkey().to_string();
     let import = format!(
-        "0x0101:0:{}:{}",
+        "0x0101:{}:{}",
         f.path("key.pk").display(),
         f.path("key.sig").display()
     );
@@ -253,7 +253,7 @@ pub fn register(f: &Fixture, key_file: &Path, extra: &[&str]) -> Output {
         "--wallet-address",
         &address,
         "--keys",
-        "0x0101=1",
+        "0x0101",
         "--import-key",
         &import,
         "--lock-passphrase",
@@ -308,7 +308,7 @@ pub fn nonce_account(f: &Fixture, address: Address, authority: Address, durable:
 pub fn update(f: &Fixture, extra: &[&str]) -> Output {
     let address = f.wallet.pubkey().to_string();
     let import = format!(
-        "0x0101:0:{}:{}",
+        "0x0101:{}:{}",
         f.path("key.pk").display(),
         f.path("key.sig").display()
     );
@@ -318,7 +318,7 @@ pub fn update(f: &Fixture, extra: &[&str]) -> Output {
         "--wallet-address",
         &address,
         "--keys",
-        "0x0101=1",
+        "0x0101",
         "--import-key",
         &import,
         "--lock-passphrase",

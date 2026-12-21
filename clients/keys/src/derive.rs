@@ -3,7 +3,7 @@
 //! ```text
 //! PRK  = HKDF-Extract(salt = tag(SALT), IKM = wallet_seed)
 //! seed = HKDF-Expand(PRK,
-//!                    info = tag(INFO_PREFIX) || scheme_id:u16le || key_index:u16le,
+//!                    info = tag(INFO_PREFIX) || scheme_id:u16le,
 //!                    L    = scheme.keygen_seed_len())
 //! ```
 //!
@@ -72,13 +72,13 @@ impl WalletSeed {
         prk(&self.seed)
     }
 
-    /// Derives the seed fed to `scheme`'s deterministic key generation.
-    pub fn keygen_seed(&self, scheme: SchemeId, key_index: u16) -> Zeroizing<Vec<u8>> {
+    /// Derives the seed fed to `scheme`'s deterministic key generation: a
+    /// wallet has one key per scheme.
+    pub fn keygen_seed(&self, scheme: SchemeId) -> Zeroizing<Vec<u8>> {
         let info = [
             &tag_len(INFO_PREFIX)[..],
             INFO_PREFIX,
             &scheme.to_u16().to_le_bytes(),
-            &key_index.to_le_bytes(),
         ]
         .concat();
         let mut out = Zeroizing::new(vec![0u8; scheme.keygen_seed_len()]);
@@ -196,13 +196,13 @@ mod tests {
             "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
         );
         assert_eq!(
-            hex::encode(w.keygen_seed(SchemeId::MlDsa44, 0)),
-            "7581ba9ff3fc0791b0f53b2ea30c649d445fd05d8897026811f0c653fb76b7db"
+            hex::encode(w.keygen_seed(SchemeId::MlDsa44)),
+            "08b6f1f28d374e1fe3a181dd5f7cb8bae246d21990ed2b8adf80754a6dddc68f"
         );
         assert_eq!(
-            hex::encode(w.keygen_seed(SchemeId::SlhDsaSha2_128s, 2)),
-            "b78da648659bec6ba1c83a1a2d4dd12367bb9cb4c161ebfa4faba4060e1d25af\
-             31be92b6dbe4dadd637a8faa481b7a03"
+            hex::encode(w.keygen_seed(SchemeId::SlhDsaSha2_128s)),
+            "f82fa98a20859ef1a6ab66f4e3a5539436f9ba4880d85df8861d47f75c4c9da2\
+             280b414b8f345c9a72b46fb972a53800"
         );
         let nonce: LockNonce = core::array::from_fn(|i| i as u8);
         assert_eq!(
@@ -256,15 +256,11 @@ mod tests {
     #[test]
     fn seeds_are_deterministic_and_domain_separated() {
         let w = WalletSeed::new([7; 32]);
-        let a = w.keygen_seed(SchemeId::MlDsa44, 0);
-        assert_eq!(*a, *w.keygen_seed(SchemeId::MlDsa44, 0));
+        let a = w.keygen_seed(SchemeId::MlDsa44);
+        assert_eq!(*a, *w.keygen_seed(SchemeId::MlDsa44));
         assert_eq!(a.len(), 32);
-        assert_ne!(
-            *a,
-            *WalletSeed::new([8; 32]).keygen_seed(SchemeId::MlDsa44, 0)
-        );
-        assert_ne!(*a, *w.keygen_seed(SchemeId::MlDsa44, 1));
-        assert_ne!(*a, w.keygen_seed(SchemeId::MlDsa65, 0)[..]);
-        assert_eq!(w.keygen_seed(SchemeId::SlhDsaShake256s, 0).len(), 96);
+        assert_ne!(*a, *WalletSeed::new([8; 32]).keygen_seed(SchemeId::MlDsa44));
+        assert_ne!(*a, w.keygen_seed(SchemeId::MlDsa65)[..]);
+        assert_eq!(w.keygen_seed(SchemeId::SlhDsaShake256s).len(), 96);
     }
 }

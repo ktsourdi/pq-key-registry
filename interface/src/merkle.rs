@@ -1,7 +1,7 @@
 //! Merkle commitment to the key set.
 //!
 //! ```text
-//! leaf      = SHA256(tag(LEAF_TAG) || scheme_id:u16le || key_index:u16le || SHA256(pk))
+//! leaf      = SHA256(tag(LEAF_TAG) || scheme_id:u16le || SHA256(pk))
 //! node      = SHA256(tag(NODE_TAG) || left || right)
 //! empty     = [0u8; 32]          (unused leaves)
 //! tree_root = the node at level TREE_HEIGHT
@@ -44,12 +44,11 @@ pub fn public_key_hash(public_key: &[u8]) -> Hash {
     hashv(&[public_key])
 }
 
-pub fn leaf_hash(scheme: SchemeId, key_index: u16, public_key_hash: &Hash) -> Hash {
+pub fn leaf_hash(scheme: SchemeId, public_key_hash: &Hash) -> Hash {
     hashv(&[
         &tag_len(LEAF_TAG),
         LEAF_TAG,
         &scheme.to_u16().to_le_bytes(),
-        &key_index.to_le_bytes(),
         public_key_hash.as_ref(),
     ])
 }
@@ -89,7 +88,7 @@ pub fn tree_root_from_proof(leaf: &Hash, leaf_index: usize, proof: &MerkleProof)
 }
 
 /// The check the patched runtime makes before accepting a key for `wallet`:
-/// the key set commits to `(scheme, key_index)`, and the key's leaf, at the
+/// the key set commits to a key of `scheme`, and the key's leaf, at the
 /// index the key set assigns it, leads through `proof` to a tree whose
 /// registered root is `root`.
 pub fn verify_key(
@@ -97,14 +96,13 @@ pub fn verify_key(
     wallet: &[u8; 32],
     key_set: &EncodedKeySet,
     scheme: SchemeId,
-    key_index: u16,
     public_key_hash: &Hash,
     proof: &MerkleProof,
 ) -> bool {
-    let Some(leaf_index) = key_set.leaf_index(scheme, key_index) else {
+    let Some(leaf_index) = key_set.leaf_index(scheme) else {
         return false;
     };
-    let leaf = leaf_hash(scheme, key_index, public_key_hash);
+    let leaf = leaf_hash(scheme, public_key_hash);
     let Some(tree_root) = tree_root_from_proof(&leaf, leaf_index, proof) else {
         return false;
     };
@@ -117,14 +115,14 @@ mod tests {
 
     #[test]
     fn key_verification() {
-        // Two ML-DSA-44 keys: leaf 1 is (MlDsa44, 1). Hand-build its path:
-        // sibling leaf 0 at level 0, then arbitrary siblings above.
-        let set = [1, 1, 1, 2];
+        // ML-DSA-44 and FN-DSA-R3-512: leaf 1 is the FN-DSA key. Hand-build
+        // its path: sibling leaf 0 at level 0, then arbitrary siblings above.
+        let set = [2, 1, 1, 1, 2];
         let set = EncodedKeySet::parse(&set).unwrap();
         let wallet = [5; 32];
         let pk = public_key_hash(b"pk");
         let l0 = Hash::new_from_array([1u8; 32]);
-        let l1 = leaf_hash(SchemeId::MlDsa44, 1, &pk);
+        let l1 = leaf_hash(SchemeId::FnDsaR3_512, &pk);
         let mut proof = [Hash::new_from_array([7u8; 32]); TREE_HEIGHT];
         proof[0] = l0;
         let mut tree_root = node_hash(&l0, &l1);
@@ -134,73 +132,21 @@ mod tests {
         assert_eq!(tree_root_from_proof(&l1, 1, &proof), Some(tree_root));
         assert_eq!(tree_root_from_proof(&l1, NUM_LEAVES, &proof), None);
         let root = registered_root(&wallet, &set, &tree_root);
-        assert!(verify_key(
-            &root,
-            &wallet,
-            &set,
-            SchemeId::MlDsa44,
-            1,
-            &pk,
-            &proof
-        ));
+        let verify = |wallet: &[u8; 32], set: &EncodedKeySet, scheme, pk: &Hash| {
+            verify_key(&root, wallet, set, scheme, pk, &proof)
+        };
+        assert!(verify(&wallet, &set, SchemeId::FnDsaR3_512, &pk));
         // Another wallet, key, scheme or key set does not verify.
-        assert!(!verify_key(
-            &root,
-            &[6; 32],
-            &set,
-            SchemeId::MlDsa44,
-            1,
-            &pk,
-            &proof
-        ));
+        assert!(!verify(&[6; 32], &set, SchemeId::FnDsaR3_512, &pk));
         let other_pk = public_key_hash(b"other");
-        assert!(!verify_key(
-            &root,
-            &wallet,
-            &set,
-            SchemeId::MlDsa44,
-            1,
-            &other_pk,
-            &proof
-        ));
-        assert!(!verify_key(
-            &root,
-            &wallet,
-            &set,
-            SchemeId::MlDsa44,
-            0,
-            &pk,
-            &proof
-        ));
-        assert!(!verify_key(
-            &root,
-            &wallet,
-            &set,
-            SchemeId::MlDsa44,
-            2,
-            &pk,
-            &proof
-        ));
-        assert!(!verify_key(
-            &root,
-            &wallet,
-            &set,
-            SchemeId::MlDsa65,
-            1,
-            &pk,
-            &proof
-        ));
-        let bigger = [1, 1, 1, 3];
-        let bigger = EncodedKeySet::parse(&bigger).unwrap();
-        assert!(!verify_key(
-            &root,
-            &wallet,
-            &bigger,
-            SchemeId::MlDsa44,
-            1,
-            &pk,
-            &proof
-        ));
+        assert!(!verify(&wallet, &set, SchemeId::FnDsaR3_512, &other_pk));
+        assert!(!verify(&wallet, &set, SchemeId::MlDsa44, &pk));
+        assert!(!verify(&wallet, &set, SchemeId::FnDsaR3_1024, &pk));
+        // FN-DSA-R3-512 stays at leaf 1, so only the root's commitment to
+        // the key set rejects this.
+        let other = [3, 1, 1, 1, 2, 1, 3];
+        let other = EncodedKeySet::parse(&other).unwrap();
+        assert!(!verify(&wallet, &other, SchemeId::FnDsaR3_512, &pk));
     }
 
     /// The tags are length-prefixed: computed independently with Python's
@@ -215,32 +161,27 @@ mod tests {
         assert_eq!(
             hex::encode(leaf_hash(
                 SchemeId::FnDsaR3_512,
-                3,
                 &Hash::new_from_array([9; 32])
             )),
-            "a2d5a546a6517510ee45ba4fe7cd62d3e06f970c40e7cfa87110f1a29136e0a1"
+            "1e0bb01a6ec42b8436b5707b454a4e3a5bc6e2448976f42efcd3eaef3e999d9e"
         );
-        let set = [3, 1, 1, 1, 1, 2, 1, 1, 3, 1];
+        let set = [3, 1, 1, 1, 2, 1, 3];
         assert_eq!(
             hex::encode(registered_root(
                 &[1; 32],
                 &EncodedKeySet::parse(&set).unwrap(),
                 &Hash::new_from_array([2; 32])
             )),
-            "848849b829c231da29a4560875afeadbca472549e5319b5bc55a86f03ff4c536"
+            "47f232aa2c7c2e89a86cff856c4c6db1c083fdf3c12c7f9471f3d9a969a86c05"
         );
     }
 
     #[test]
-    fn leaf_binds_scheme_and_index() {
+    fn leaf_binds_scheme() {
         let pk = public_key_hash(b"pk");
         assert_ne!(
-            leaf_hash(SchemeId::MlDsa44, 0, &pk),
-            leaf_hash(SchemeId::MlDsa65, 0, &pk)
-        );
-        assert_ne!(
-            leaf_hash(SchemeId::MlDsa44, 0, &pk),
-            leaf_hash(SchemeId::MlDsa44, 1, &pk)
+            leaf_hash(SchemeId::MlDsa44, &pk),
+            leaf_hash(SchemeId::MlDsa65, &pk)
         );
     }
 }

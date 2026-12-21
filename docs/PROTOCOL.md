@@ -131,7 +131,7 @@ unchanged:
 ```text
 PRK  = HKDF-Extract(salt = tag("solana-pq-key-registry/v1/master"), IKM = wallet_seed)
 seed = HKDF-Expand(PRK,
-                   info = tag("solana-pq-key-registry/v1/keygen") ‖ scheme_id:u16 ‖ key_index:u16,
+                   info = tag("solana-pq-key-registry/v1/keygen") ‖ scheme_id:u16,
                    L    = keygen_seed_len(scheme))
 (pk, sk) = Scheme.KeyGen(seed)
 ```
@@ -183,7 +183,7 @@ keys, so a client must not import unless the user asks for it explicitly.
   from the wallet's ed25519 scalar, from shares of it, or from anything else
   a quantum attacker can recover from public data.
 - The [key tree](#key-tree) treats both kinds of key the same. An imported
-  key takes a `(scheme_id, key_index)` slot of the key set like any other,
+  key takes the slot of its scheme in the key set like any other,
   and its leaf is built from its public key in the same way. A tree may hold
   derived and imported keys side by side. Neither the root nor the chain
   records which keys are imported.
@@ -208,10 +208,11 @@ keys, so a client must not import unless the user asks for it explicitly.
 
 ## Key tree
 
-A binary Merkle tree of fixed height 5, so it holds up to 32 keys.
+A binary Merkle tree of fixed height 5, so it has 32 leaves: room for one
+key of each of the 11 schemes, and for schemes added later.
 
 ```text
-leaf      = H(tag("solana-pq-key-registry/v1/leaf") ‖ scheme_id:u16 ‖ key_index:u16 ‖ H(pk))
+leaf      = H(tag("solana-pq-key-registry/v1/leaf") ‖ scheme_id:u16 ‖ H(pk))
 node      = H(tag("solana-pq-key-registry/v1/node") ‖ left ‖ right)
 empty     = [0; 32]                                         (unused leaves)
 tree_root = the node at level 5
@@ -241,32 +242,30 @@ it is registered for, and `key_set` is the encoded [key set](#key-sets).
 
 ### Key sets
 
-Which keys a tree holds is given by a *key set*: a list of
-`(scheme_id, count)` entries, committing keys `0..count` of each scheme.
-A key set always starts with ML-DSA-44: its first entry is `0x0101`, so the
-first key, at leaf 0, is always `(0x0101, 0)`. Schemes are unique, counts are
-non-zero, and the counts add up to at most 32, so it commits between 1 and 32
-keys. Clients and the verification library reject a key set without ML-DSA-44.
+Which keys a tree holds is given by a *key set*: a list of schemes,
+committing one key of each. A key set never holds two keys of the same
+scheme. It always starts with ML-DSA-44: its first entry is `0x0101`, the
+lowest ID, so the key at leaf 0 is always the ML-DSA-44 key. Clients and the
+verification library reject a key set without ML-DSA-44, or with a scheme
+listed twice.
 The program never sees a key set, only the root, so it cannot enforce this:
 a root committing to a key set without ML-DSA-44 can be registered, but no
 key can spend with it.
-Leaves are packed from index 0 in canonical order (by `scheme_id`, then
-`key_index`); the remaining leaves are empty. The text form is
-`0x0101=1,0x0201=4,...`.
+Leaves are packed from index 0 in canonical order (by `scheme_id`); the
+remaining leaves are empty. The text form is `0x0101,0x0201,...`.
 
 The root commits to the key set in this encoding:
 
 ```text
-key_set = n:u8 ‖ n × (scheme_id:u16 ‖ count:u8)     (n entries, sorted by scheme_id)
+key_set = n:u8 ‖ n × scheme_id:u16     (n entries, strictly increasing)
 ```
 
-The default key set encodes to 10 bytes: `03 | 01 01 01 | 01 02 01 | 01 03 01`.
+The default key set encodes to 7 bytes: `03 | 01 01 | 01 02 | 01 03`.
 
-Because the root commits to the key set, it fixes which scheme and key index
-sits at each leaf, and that every other leaf is empty. Whoever builds the
-tree cannot hide an extra key in an unused leaf: a spend carries the key set,
-and the runtime accepts a key only at the leaf the key set assigns to its
-scheme and key index.
+Because the root commits to the key set, it fixes which scheme sits at each
+leaf, and that every other leaf is empty. Whoever builds the tree cannot
+hide an extra key in an unused leaf: a spend carries the key set, and the
+runtime accepts a key only at the leaf the key set assigns to its scheme.
 
 With derived keys only, the root is a function of `(wallet_seed, key_set)`;
 the wallet address it binds follows from the seed. With
@@ -282,8 +281,7 @@ The default key set is one key per family:
 | FN-DSA-R3-512 | Smallest signatures, so the cheapest post-Q-day transactions. |
 | SLH-DSA-SHA2-128s | Hash-based, so it survives a break of lattices. |
 
-Each key can sign many times, so one per scheme is enough. A wallet that
-wants spare keys uses a larger key set.
+Each key can sign many times, so one per scheme is enough.
 
 Adding or deprecating schemes needs no protocol change:
 
@@ -295,7 +293,7 @@ Adding or deprecating schemes needs no protocol change:
 
 ### Example: the default key set
 
-How the root of the default key set (`0x0101=1,0x0201=1,0x0301=1`) is built.
+How the root of the default key set (`0x0101,0x0201,0x0301`) is built.
 
 **1. Derive each committed key and hash it into a leaf.**
 
@@ -307,18 +305,17 @@ How the root of the default key set (`0x0101=1,0x0201=1,0x0301=1`) is built.
         ┌───────────────────────┼───────────────────────┐
         │ info = tag(".../keygen")                      │
         │  ‖ scheme_id          │                       │
-        │  ‖ key_index          │                       │
         ▼                       ▼                       ▼
-  seed(0x0101, 0)         seed(0x0201, 0)         seed(0x0301, 0)
+   seed(0x0101)            seed(0x0201)            seed(0x0301)
         │ ML-DSA-44             │ FN-DSA-R3-512         │ SLH-DSA-SHA2-128s
         │ KeyGen                │ KeyGen                │ KeyGen
         ▼                       ▼                       ▼
       pk₀ (1312 B)            pk₁ (897 B)             pk₂ (32 B)
         │                       │                       │
         ▼                       ▼                       ▼
-  leaf₀ = H(tag(".../leaf") ‖ 0x0101 ‖ 0 ‖ H(pk₀))
-  leaf₁ = H(tag(".../leaf") ‖ 0x0201 ‖ 0 ‖ H(pk₁))
-  leaf₂ = H(tag(".../leaf") ‖ 0x0301 ‖ 0 ‖ H(pk₂))
+  leaf₀ = H(tag(".../leaf") ‖ 0x0101 ‖ H(pk₀))
+  leaf₁ = H(tag(".../leaf") ‖ 0x0201 ‖ H(pk₁))
+  leaf₂ = H(tag(".../leaf") ‖ 0x0301 ‖ H(pk₂))
 ```
 
 **2. Place the leaves, hash up 5 levels, and bind the wallet and key set.**
@@ -343,7 +340,7 @@ level 0     leaf₀ leaf₁ leaf₂  0    0     0     0     0   ...  0
    index)    [0]    [1]    [2]   [3]  [4]   [5]   [6]   [7]  ... [31]
 
   every node = H(tag(".../node") ‖ left ‖ right)
-  key_set    = 03 | 01 01 01 | 01 02 01 | 01 03 01
+  key_set    = 03 | 01 01 | 01 02 | 01 03
 ```
 
 **3. The Merkle proof of one key.** The key set puts the FN-DSA key at leaf
@@ -392,7 +389,6 @@ verify per key):
 | SLH-DSA-SHA2-128s | ~90 ms |
 | SLH-DSA-SHAKE-128s | ~630 ms |
 | Default key set (3 keys) | ~90 ms |
-| 10 keys each of the three default schemes | ~0.9 s |
 
 ## Key file
 
@@ -408,11 +404,11 @@ spend needs one.
 {
   "format": "solana-pq-key-registry/v1/keys",
   "wallet": "<base58 address>",
-  "keySet": "0x0101=1,0x0201=1,0x0301=1",
+  "keySet": "0x0101,0x0201,0x0301",
   "root": "<base64>",
   "keys": [
-    { "schemeId": "0x0101", "scheme": "MlDsa44", "keyIndex": 0, "publicKey": "<base64>", "imported": false },
-    { "schemeId": "0x0201", "scheme": "FnDsaR3_512", "keyIndex": 0, "publicKey": "<base64>", "imported": true }
+    { "schemeId": "0x0101", "scheme": "MlDsa44", "publicKey": "<base64>", "imported": false },
+    { "schemeId": "0x0201", "scheme": "FnDsaR3_512", "publicKey": "<base64>", "imported": true }
   ]
 }
 ```
@@ -687,7 +683,7 @@ This repository covers registration only. For context, the validator patch
 is expected to work as follows:
 
 - **Spend.** A transaction carries
-  `(wallet, key_set, scheme, key_index, pk, proof, pq_signature)` for any
+  `(wallet, key_set, scheme, pk, proof, pq_signature)` for any
   committed key. The runtime loads `registry(wallet)`, checks that it still
   accepts `scheme`, finds the key's leaf index from `key_set` (rejecting a
   key the key set does not list), rebuilds `tree_root` from the leaf and the
@@ -697,12 +693,12 @@ is expected to work as follows:
   That covers SOL, token accounts, stake and every other authority at once.
   No proof of possession is needed beforehand: inclusion in the root the
   owner committed already shows the key is theirs.
-- **Spend size.** The PQ part alone is `key_set + 4 + 160 + pk + sig` bytes.
-  With the default key set (10 bytes) that is at most 1,823 bytes for
-  FN-DSA-R3-512, 3,906 for ML-DSA-44 and 8,062 for SLH-DSA-SHA2-128s. A
+- **Spend size.** The PQ part alone is `key_set + 2 + 160 + pk + sig` bytes.
+  With the default key set (7 bytes) that is at most 1,818 bytes for
+  FN-DSA-R3-512, 3,901 for ML-DSA-44 and 8,057 for SLH-DSA-SHA2-128s. A
   legacy or v0 transaction holds 1,232 bytes, so none of them fits there. A
   v1 transaction, active on mainnet since epoch 1035, holds 4,096:
-  FN-DSA-R3-512 fits with room to spare, ML-DSA-44 leaves 190 bytes for the
+  FN-DSA-R3-512 fits with room to spare, ML-DSA-44 leaves 195 bytes for the
   rest of the transaction (its signatures, account keys and instructions),
   and SLH-DSA-SHA2-128s does not fit. Raising the limit further is a separate
   effort.

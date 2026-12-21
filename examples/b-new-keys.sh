@@ -23,7 +23,7 @@ run "$KEYGEN" new-key --scheme 0x0101 --out mldsa44 --self-check-signature
 
 step "Register it for the wallet's address"
 run "$CLI" register --keypair wallet.json "${NET[@]}" \
-    --keys 0x0101=1 --import-key 0x0101:0:mldsa44.pk:mldsa44.sig --key-file keys.json
+    --keys 0x0101 --import-key 0x0101:mldsa44.pk:mldsa44.sig --key-file keys.json
 
 step "The registered root matches the key file (no secret needed)"
 run "$CLI" status "${NET[@]}" --key-file keys.json

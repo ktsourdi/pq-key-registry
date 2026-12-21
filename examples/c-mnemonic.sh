@@ -43,8 +43,8 @@ step "Store the seeds of the derived keys (add --secret-format secret-key for se
 run "$KEYGEN" root --mnemonic wallet.mnemonic --secret-dir pq-secrets --secret-format seed
 run ls pq-secrets
 
-step "Update: rotate to two keys each of ML-DSA-44 and FN-DSA-R3-512"
-run "$CLI" update "${SIGN[@]}" "${NET[@]}" --keys 0x0101=2,0x0201=2 --key-file keys-v2.json
+step "Update: rotate to one key each of ML-DSA-44 and FN-DSA-R3-512"
+run "$CLI" update "${SIGN[@]}" "${NET[@]}" --keys 0x0101,0x0201 --key-file keys-v2.json
 run "$CLI" status "${NET[@]}" --key-file keys-v2.json
 run "$KEYGEN" check-key-file keys-v2.json
 

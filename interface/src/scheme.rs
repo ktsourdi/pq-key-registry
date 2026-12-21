@@ -12,8 +12,9 @@ pub const TREE_HEIGHT: usize = 5;
 /// Number of leaves in the key tree, i.e. the maximum number of committed
 /// keys.
 ///
-/// Positions are not tied to schemes: each leaf hash binds its own scheme ID
-/// and key index, so any scheme can occupy any leaf.
+/// Positions are not tied to schemes: each leaf hash binds its own scheme ID,
+/// so any scheme can occupy any leaf. A key set holds at most one key per
+/// scheme, so [`SchemeId::ALL`] keys at most.
 pub const NUM_LEAVES: usize = 1 << TREE_HEIGHT;
 
 /// Signature scheme identifier, encoded as a little-endian `u16`.

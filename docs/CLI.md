@@ -89,18 +89,18 @@ Wallet:
 
 Keys:
       --keys <KEYS>
-          Keys to commit: comma-separated `scheme_id=count`, IDs in hex (e.g. `0x0101=1,0x0301=4`). Defaults to one ML-DSA-44, one FN-DSA-R3-512 and one SLH-DSA-SHA2-128s key. Back up a non-default value with the wallet: it is needed to rebuild the root
+          Schemes to commit a key of: comma-separated scheme IDs in hex, each at most once, ML-DSA-44 (`0x0101`) among them (e.g. `0x0101,0x0301`). Defaults to ML-DSA-44, FN-DSA-R3-512 and SLH-DSA-SHA2-128s. Back up a non-default value with the wallet: it is needed to rebuild the root
 
-          [default: 0x0101=1,0x0201=1,0x0301=1]
+          [default: 0x0101,0x0201,0x0301]
 
       --import-key <SPEC>
-          Commit a key generated elsewhere instead of deriving it, as `SCHEME_ID:KEY_INDEX:PUBLIC_KEY_FILE:SIGNATURE_FILE`; repeatable. For advanced use only: the wallet backup does not cover it, so keep the key file. See docs/PROTOCOL.md, "Imported keys"
+          Commit a key generated elsewhere instead of deriving it, as `SCHEME_ID:PUBLIC_KEY_FILE:SIGNATURE_FILE`; repeatable. For advanced use only: the wallet backup does not cover it, so keep the key file. See docs/PROTOCOL.md, "Imported keys"
 
       --key-file <KEY_FILE>
           Write the wallet, key set, root and every public key to this JSON file (no secrets; proofs follow from the keys). Refuses to overwrite an existing file
 
       --secret-dir <DIR>
-          Also write the secret of every derived key to this directory, one base64 file `SCHEME-INDEX.seed` or `.sk` each (see `--secret-format`), so a key can be used without the wallet seed. Created owner-only; never overwrites. Imported keys are skipped: this tool never held them. These files are secrets: whoever reads one can sign with that key. Directory must not already exist; the command creates it
+          Also write the secret of every derived key to this directory, one base64 file `SCHEME.seed` or `.sk` each (see `--secret-format`), so a key can be used without the wallet seed. Created owner-only; never overwrites. Imported keys are skipped: this tool never held them. These files are secrets: whoever reads one can sign with that key. Directory must not already exist; the command creates it
 
       --secret-format <SECRET_FORMAT>
           What `--secret-dir` stores: `seed`, the input of the scheme's deterministic key generation, or `secret-key`, the expanded secret key
@@ -149,18 +149,18 @@ Wallet:
 
 Keys:
       --keys <KEYS>
-          Keys to commit: comma-separated `scheme_id=count`, IDs in hex (e.g. `0x0101=1,0x0301=4`). Defaults to one ML-DSA-44, one FN-DSA-R3-512 and one SLH-DSA-SHA2-128s key. Back up a non-default value with the wallet: it is needed to rebuild the root
+          Schemes to commit a key of: comma-separated scheme IDs in hex, each at most once, ML-DSA-44 (`0x0101`) among them (e.g. `0x0101,0x0301`). Defaults to ML-DSA-44, FN-DSA-R3-512 and SLH-DSA-SHA2-128s. Back up a non-default value with the wallet: it is needed to rebuild the root
 
-          [default: 0x0101=1,0x0201=1,0x0301=1]
+          [default: 0x0101,0x0201,0x0301]
 
       --import-key <SPEC>
-          Commit a key generated elsewhere instead of deriving it, as `SCHEME_ID:KEY_INDEX:PUBLIC_KEY_FILE:SIGNATURE_FILE`; repeatable. For advanced use only: the wallet backup does not cover it, so keep the key file. See docs/PROTOCOL.md, "Imported keys"
+          Commit a key generated elsewhere instead of deriving it, as `SCHEME_ID:PUBLIC_KEY_FILE:SIGNATURE_FILE`; repeatable. For advanced use only: the wallet backup does not cover it, so keep the key file. See docs/PROTOCOL.md, "Imported keys"
 
       --key-file <KEY_FILE>
           Write the wallet, key set, root and every public key to this JSON file (no secrets; proofs follow from the keys). Refuses to overwrite an existing file
 
       --secret-dir <DIR>
-          Also write the secret of every derived key to this directory, one base64 file `SCHEME-INDEX.seed` or `.sk` each (see `--secret-format`), so a key can be used without the wallet seed. Created owner-only; never overwrites. Imported keys are skipped: this tool never held them. These files are secrets: whoever reads one can sign with that key. Directory must not already exist; the command creates it
+          Also write the secret of every derived key to this directory, one base64 file `SCHEME.seed` or `.sk` each (see `--secret-format`), so a key can be used without the wallet seed. Created owner-only; never overwrites. Imported keys are skipped: this tool never held them. These files are secrets: whoever reads one can sign with that key. Directory must not already exist; the command creates it
 
       --secret-format <SECRET_FORMAT>
           What `--secret-dir` stores: `seed`, the input of the scheme's deterministic key generation, or `secret-key`, the expanded secret key
@@ -293,18 +293,18 @@ Wallet:
 
 Keys:
       --keys <KEYS>
-          Keys to commit: comma-separated `scheme_id=count`, IDs in hex (e.g. `0x0101=1,0x0301=4`). Defaults to one ML-DSA-44, one FN-DSA-R3-512 and one SLH-DSA-SHA2-128s key. Back up a non-default value with the wallet: it is needed to rebuild the root
+          Schemes to commit a key of: comma-separated scheme IDs in hex, each at most once, ML-DSA-44 (`0x0101`) among them (e.g. `0x0101,0x0301`). Defaults to ML-DSA-44, FN-DSA-R3-512 and SLH-DSA-SHA2-128s. Back up a non-default value with the wallet: it is needed to rebuild the root
 
-          [default: 0x0101=1,0x0201=1,0x0301=1]
+          [default: 0x0101,0x0201,0x0301]
 
       --import-key <SPEC>
-          Commit a key generated elsewhere instead of deriving it, as `SCHEME_ID:KEY_INDEX:PUBLIC_KEY_FILE:SIGNATURE_FILE`; repeatable. For advanced use only: the wallet backup does not cover it, so keep the key file. See docs/PROTOCOL.md, "Imported keys"
+          Commit a key generated elsewhere instead of deriving it, as `SCHEME_ID:PUBLIC_KEY_FILE:SIGNATURE_FILE`; repeatable. For advanced use only: the wallet backup does not cover it, so keep the key file. See docs/PROTOCOL.md, "Imported keys"
 
       --key-file <KEY_FILE>
           Write the wallet, key set, root and every public key to this JSON file (no secrets; proofs follow from the keys). Refuses to overwrite an existing file
 
       --secret-dir <DIR>
-          Also write the secret of every derived key to this directory, one base64 file `SCHEME-INDEX.seed` or `.sk` each (see `--secret-format`), so a key can be used without the wallet seed. Created owner-only; never overwrites. Imported keys are skipped: this tool never held them. These files are secrets: whoever reads one can sign with that key. Directory must not already exist; the command creates it
+          Also write the secret of every derived key to this directory, one base64 file `SCHEME.seed` or `.sk` each (see `--secret-format`), so a key can be used without the wallet seed. Created owner-only; never overwrites. Imported keys are skipped: this tool never held them. These files are secrets: whoever reads one can sign with that key. Directory must not already exist; the command creates it
 
       --secret-format <SECRET_FORMAT>
           What `--secret-dir` stores: `seed`, the input of the scheme's deterministic key generation, or `secret-key`, the expanded secret key
@@ -385,18 +385,18 @@ Wallet:
 
 Keys:
       --keys <KEYS>
-          Keys to commit: comma-separated `scheme_id=count`, IDs in hex (e.g. `0x0101=1,0x0301=4`). Defaults to one ML-DSA-44, one FN-DSA-R3-512 and one SLH-DSA-SHA2-128s key. Back up a non-default value with the wallet: it is needed to rebuild the root
+          Schemes to commit a key of: comma-separated scheme IDs in hex, each at most once, ML-DSA-44 (`0x0101`) among them (e.g. `0x0101,0x0301`). Defaults to ML-DSA-44, FN-DSA-R3-512 and SLH-DSA-SHA2-128s. Back up a non-default value with the wallet: it is needed to rebuild the root
 
-          [default: 0x0101=1,0x0201=1,0x0301=1]
+          [default: 0x0101,0x0201,0x0301]
 
       --import-key <SPEC>
-          Commit a key generated elsewhere instead of deriving it, as `SCHEME_ID:KEY_INDEX:PUBLIC_KEY_FILE:SIGNATURE_FILE`; repeatable. For advanced use only: the wallet backup does not cover it, so keep the key file. See docs/PROTOCOL.md, "Imported keys"
+          Commit a key generated elsewhere instead of deriving it, as `SCHEME_ID:PUBLIC_KEY_FILE:SIGNATURE_FILE`; repeatable. For advanced use only: the wallet backup does not cover it, so keep the key file. See docs/PROTOCOL.md, "Imported keys"
 
       --key-file <KEY_FILE>
           Write the wallet, key set, root and every public key to this JSON file (no secrets; proofs follow from the keys). Refuses to overwrite an existing file
 
       --secret-dir <DIR>
-          Also write the secret of every derived key to this directory, one base64 file `SCHEME-INDEX.seed` or `.sk` each (see `--secret-format`), so a key can be used without the wallet seed. Created owner-only; never overwrites. Imported keys are skipped: this tool never held them. These files are secrets: whoever reads one can sign with that key. Directory must not already exist; the command creates it
+          Also write the secret of every derived key to this directory, one base64 file `SCHEME.seed` or `.sk` each (see `--secret-format`), so a key can be used without the wallet seed. Created owner-only; never overwrites. Imported keys are skipped: this tool never held them. These files are secrets: whoever reads one can sign with that key. Directory must not already exist; the command creates it
 
       --secret-format <SECRET_FORMAT>
           What `--secret-dir` stores: `seed`, the input of the scheme's deterministic key generation, or `secret-key`, the expanded secret key

@@ -28,7 +28,7 @@ run "$KEYGEN" new-key --scheme 0x0101 --out mldsa44 --self-check-signature
 demo_passphrase passphrase.txt
 
 REGISTER=(register --wallet-address "$WALLET" "${NET[@]}" --fee-payer payer.json
-    --keys 0x0101=1 --import-key 0x0101:0:mldsa44.pk:mldsa44.sig
+    --keys 0x0101 --import-key 0x0101:mldsa44.pk:mldsa44.sig
     --lock-passphrase passphrase.txt --key-file keys.json)
 
 step "Step 1: sign what can be signed here, send nothing"
