@@ -4,6 +4,7 @@ use {
     crate::{backend::SignatureBackend, derive::WalletSeed, keyset::KeySet, Error},
     solana_hash::Hash,
     solana_pq_key_registry_interface::{
+        authorization::{Authorization, LEAF_INDEX, SCHEME},
         merkle::{leaf_hash, node_hash, public_key_hash, registered_root, MerkleProof, EMPTY_LEAF},
         scheme::{SchemeId, NUM_LEAVES, TREE_HEIGHT},
     },
@@ -88,6 +89,38 @@ impl Commitment {
     /// The root to register: binds the wallet, the key set and the tree.
     pub fn root(&self) -> Hash {
         root_of(&self.wallet, &self.key_set, &self.tree)
+    }
+
+    /// The ML-DSA-44 key, which authorizes `Update` and `Close`: every key
+    /// set has it, at leaf 0.
+    pub fn authorizing_key(&self) -> &CommittedKey {
+        let key = &self.keys[LEAF_INDEX];
+        debug_assert_eq!(key.scheme, SCHEME);
+        key
+    }
+
+    /// The authorization of `Update` or `Close` by the ML-DSA-44 key, whose
+    /// signature of the instruction's message is `signature`, with the
+    /// [`Authorization::lifetime`] `lifetime` that the message names, and the
+    /// proof of the key's leaf. The signature is not checked here.
+    pub fn authorization(
+        &self,
+        signature: &[u8],
+        lifetime: [u8; 4],
+    ) -> Result<(Authorization, MerkleProof), Error> {
+        let bad = |what: &str| Error::Backend(format!("{} key: {what}", SCHEME.name()));
+        let key = self.authorizing_key();
+        let authorization = Authorization {
+            // Checked when the commitment was built.
+            public_key: key.public_key[..]
+                .try_into()
+                .map_err(|_| bad("wrong public key length"))?,
+            signature: signature
+                .try_into()
+                .map_err(|_| bad("wrong signature length"))?,
+            lifetime,
+        };
+        Ok((authorization, self.tree.proof(key.leaf_index)))
     }
 }
 
@@ -222,6 +255,34 @@ mod tests {
         assert_ne!(root_of(&[1; 32], &set, &c.tree), root);
         let fewer = KeySet::new(set.schemes().filter(|s| *s != SchemeId::MlDsa87)).unwrap();
         assert_ne!(root_of(&wallet.address(), &fewer, &c.tree), root);
+    }
+
+    #[test]
+    fn authorizations_carry_the_key_and_its_proof() {
+        let wallet = WalletSeed::new([42; 32]);
+        let set: KeySet = "0x0101,0x0201,0x0301".parse().unwrap();
+        let c = checked_commitment(&MockBackend, &wallet, &set).unwrap();
+        assert_eq!(c.authorizing_key().scheme, SCHEME);
+        let signature = [7; SCHEME.max_signature_len()];
+        let (a, proof) = c.authorization(&signature, [9; 4]).unwrap();
+        assert_eq!(a.lifetime, [9; 4]);
+        assert_eq!(a.public_key[..], c.keys[0].public_key);
+        assert_eq!(a.signature, signature);
+        let registry = solana_pq_key_registry_interface::state::Registry {
+            account_version: 1,
+            bump: 0,
+            wallet: wallet.address(),
+            root: c.root(),
+            updated_slot: [0; 8],
+        };
+        assert_eq!(proof, c.tree.proof(0));
+        // Three keys: the siblings of leaf 0 are leaf 1 and the node above
+        // leaf 2, and the rest are roots of empty subtrees.
+        let compact = [&proof[0].as_bytes()[..], &proof[1].as_bytes()[..]].concat();
+        assert!(a.key_is_registered(&registry, &set.encoded(), &compact));
+        assert!(!a.key_is_registered(&registry, &set.encoded(), &compact[..32]));
+        // A signature of the wrong length.
+        assert!(c.authorization(&signature[1..], [9; 4]).is_err());
     }
 
     #[test]

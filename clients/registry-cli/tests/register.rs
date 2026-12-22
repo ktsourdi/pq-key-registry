@@ -41,11 +41,6 @@ fn register_without_the_seed_then_sign_only_and_signer() {
         .decode(field(&printed, "message to sign (base64):"))
         .unwrap();
     let blockhash = field(&printed, "blockhash:");
-    let nonce = field(&printed, "lock-nonce:").to_string();
-    assert!(
-        printed.contains(&format!("--lock-nonce {nonce}")),
-        "{printed}"
-    );
     let signature = f.wallet.sign_message(&message).to_string();
     let out = register(
         &f,
@@ -53,8 +48,6 @@ fn register_without_the_seed_then_sign_only_and_signer() {
         &[
             "--blockhash",
             &blockhash,
-            "--lock-nonce",
-            &nonce,
             "--signer",
             &format!("{address}={signature}"),
         ],
@@ -68,11 +61,11 @@ fn register_without_the_seed_then_sign_only_and_signer() {
     let sent = f.rpc.node.0.lock().unwrap();
     assert_eq!(sent.len(), 1);
     let tx = &sent[0];
-    assert_eq!(tx.message_data(), message);
+    assert_eq!(tx.message.serialize(), message);
     assert!(tx.signatures[0].verify(f.wallet.pubkey().as_ref(), &message));
-    let last = tx.message.instructions.last().unwrap();
+    let last = tx.message.instructions().last().unwrap();
     assert_eq!(
-        tx.message.account_keys[usize::from(last.program_id_index)],
+        tx.message.static_account_keys()[usize::from(last.program_id_index)],
         f.program_id
     );
 }
@@ -102,6 +95,12 @@ fn signer_refuses_a_signature_of_another_key() {
     );
     assert!(!out.status.success());
     assert!(text(&out).contains("invalid signature"), "{}", text(&out));
+    // `Create` carries no authorization, so no expiry to repeat.
+    assert!(
+        !text(&out).contains("--authorization-expiry"),
+        "{}",
+        text(&out)
+    );
     // Without a signature at all, the hint is another one.
     let out = register(&f, &key_file, &["--blockhash", &blockhash]);
     assert!(text(&out).contains("missing signature"), "{}", text(&out));
@@ -135,5 +134,28 @@ fn signer_refuses_a_signature_of_another_key() {
         ],
     );
     assert!(text(&out).contains("invalid signature"), "{}", text(&out));
+    assert!(f.rpc.node.0.lock().unwrap().is_empty());
+}
+
+/// A key set whose root could not authorize an `Update` or a `Close` is
+/// refused before anything is sent: its registry could never be changed.
+#[test]
+fn register_and_update_refuse_keys_that_could_not_authorize() {
+    let f = Fixture::new("too-many-keys");
+    let address = f.wallet.pubkey().to_string();
+    // Nine schemes: the proof of leaf 0 has four siblings.
+    let keys = "0x0101,0x0102,0x0103,0x0201,0x0202,0x0301,0x0302,0x0303,0x0304";
+    let refused = |command: &str| {
+        let out = f.cli(&[command, "--wallet-address", &address, "--keys", keys]);
+        assert!(!out.status.success());
+        assert!(
+            text(&out).contains("could never be replaced or closed"),
+            "{}",
+            text(&out)
+        );
+    };
+    refused("register");
+    registered(&f);
+    refused("update");
     assert!(f.rpc.node.0.lock().unwrap().is_empty());
 }

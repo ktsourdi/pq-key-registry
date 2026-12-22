@@ -28,7 +28,7 @@
 use {
     crate::{
         keyset::KeySet,
-        tree::{root_of, Commitment, KeyTree},
+        tree::{Commitment, CommittedKey, KeyTree},
         Error,
     },
     base64::{engine::general_purpose::STANDARD as BASE64, Engine},
@@ -130,9 +130,14 @@ impl KeyFile {
 
     /// Checks the file without any secret: the format tag and wallet, that
     /// the keys are exactly the key set in canonical order, correctly
-    /// labeled and with the right lengths, and that `root` is the root built from them with every other
-    /// leaf empty.
+    /// labeled and with the right lengths, and that `root` is the root built
+    /// from them with every other leaf empty.
     pub fn verify(&self) -> Result<(), Error> {
+        self.commitment().map(|_| ())
+    }
+
+    /// The tree and keys of a [valid](Self::verify) file.
+    pub fn commitment(&self) -> Result<Commitment, Error> {
         if self.format != KEY_FILE_FORMAT {
             return Err(bad(format!("unknown format {:?}", self.format)));
         }
@@ -146,24 +151,36 @@ impl KeyFile {
             )));
         }
         let mut leaves = vec![EMPTY_LEAF; NUM_LEAVES];
+        let mut keys = Vec::with_capacity(self.keys.len());
         for (entry, (leaf_index, scheme)) in self.keys.iter().zip(key_set.leaves()) {
             let at = format!("the {} key", scheme.name());
             if entry.scheme_id != scheme.to_string() || entry.scheme != scheme.name() {
                 return Err(bad(format!("entry for {at} is out of order or mislabeled")));
             }
-            let pk = BASE64
+            let public_key = BASE64
                 .decode(&entry.public_key)
                 .map_err(|_| bad(format!("{at}: public key is not base64")))?;
-            if pk.len() != scheme.public_key_len() {
+            if public_key.len() != scheme.public_key_len() {
                 return Err(bad(format!("{at}: wrong public key length")));
             }
-            leaves[leaf_index] = leaf_hash(scheme, &public_key_hash(&pk));
+            leaves[leaf_index] = leaf_hash(scheme, &public_key_hash(&public_key));
+            keys.push(CommittedKey {
+                scheme,
+                leaf_index,
+                public_key,
+                imported: entry.imported,
+            });
         }
-        let root = root_of(&wallet.to_bytes(), &key_set, &KeyTree::from_leaves(leaves));
-        if root != self.root()? {
+        let c = Commitment {
+            wallet: wallet.to_bytes(),
+            key_set,
+            tree: KeyTree::from_leaves(leaves),
+            keys,
+        };
+        if c.root() != self.root()? {
             return Err(bad("root is not the root of the listed keys"));
         }
-        Ok(())
+        Ok(c)
     }
 
     /// The entry for the key of `scheme`, if committed.
@@ -178,7 +195,10 @@ mod tests {
     use {
         super::*,
         crate::{
-            derive::WalletSeed, keyset::KeySet, test_util::MockBackend, tree::checked_commitment,
+            derive::WalletSeed,
+            keyset::KeySet,
+            test_util::MockBackend,
+            tree::{checked_commitment, root_of},
         },
     };
 

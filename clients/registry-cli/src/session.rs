@@ -8,8 +8,7 @@ use {
     solana_address::Address,
     solana_keypair::Keypair,
     solana_pq_key_registry_cli_common::{keys::KeyArgs, wallet::WalletArgs},
-    solana_pq_key_registry_interface::lock::LockNonce,
-    solana_pq_key_registry_keys::{derive::WalletSeed, keyfile::encode_base64, tree::Commitment},
+    solana_pq_key_registry_keys::{derive::WalletSeed, tree::Commitment},
 };
 
 /// The connection and signers of an on-chain command.
@@ -66,28 +65,9 @@ impl Session {
     }
 }
 
-/// The registry instruction a command sends.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Kind {
-    Register,
-    Update,
-    Close,
-}
-
-impl Kind {
-    /// `update` and `close` contain the current unlock, which the protocol
-    /// counts as public from the moment the transaction is broadcast. An
-    /// unsent one already carries it, so it is exposed wherever the printed
-    /// transaction goes, yet the lock is not rotated.
-    pub(crate) fn reveals_unlock(self) -> bool {
-        self != Kind::Register
-    }
-}
-
 /// Prints the result of a transaction and tells whether it was sent. One
-/// that was only signed is for a second run with `--signer`; `nonce` is the
-/// new lock's, which that run needs to rebuild the same transaction.
-pub(crate) fn report(sent: Sent, kind: Kind, done: &str, nonce: Option<&LockNonce>) -> bool {
+/// that was only signed is for a second run with `--signer`.
+pub(crate) fn report(sent: Sent, done: &str) -> bool {
     match sent {
         Sent::Confirmed(sig) => {
             println!("{done}: {sig}");
@@ -96,6 +76,7 @@ pub(crate) fn report(sent: Sent, kind: Kind, done: &str, nonce: Option<&LockNonc
         Sent::SignOnly {
             blockhash,
             nonce: durable,
+            authorization_expiry,
             message,
             signed,
             missing,
@@ -105,12 +86,10 @@ pub(crate) fn report(sent: Sent, kind: Kind, done: &str, nonce: Option<&LockNonc
             if let Some(account) = durable {
                 println!("nonce account: {account}");
             }
+            if let Some(expiry) = authorization_expiry {
+                println!("authorization expiry: {expiry}");
+            }
             println!("message to sign (base64): {message}");
-            let rerun_flags = nonce.map_or_else(String::new, |n| {
-                let n = encode_base64(n);
-                println!("lock-nonce: {n}");
-                format!(" --lock-nonce {n}")
-            });
             for (key, sig) in &signed {
                 println!("signed here: {key}={sig}");
             }
@@ -123,20 +102,19 @@ pub(crate) fn report(sent: Sent, kind: Kind, done: &str, nonce: Option<&LockNonc
             };
             println!(
                 "Sign the message with each missing signer. {when} run the same command again \
-                 without --sign-only, with `--blockhash {blockhash}{rerun_flags}` and one \
+                 without --sign-only, with `--blockhash {blockhash}` and one \
                  `--signer ADDRESS=SIGNATURE` (base58) per missing signer."
             );
+            if let Some(expiry) = authorization_expiry {
+                println!(
+                    "Pass `--authorization-expiry {expiry}` too: the authorization is good \
+                     until that slot, so the transaction must land by then."
+                );
+            }
             if let Some(account) = durable {
                 println!(
                     "To cancel the signed transaction, advance the nonce account: \
                      `solana new-nonce {account}`"
-                );
-            }
-            if kind.reveals_unlock() {
-                println!(
-                    "warning: this transaction contains the current unlock. Keep the message \
-                     private until it is sent; if it is shown, logged or lost unsent, run \
-                     `update` with a new lock to rotate it"
                 );
             }
             false
@@ -150,13 +128,11 @@ pub(crate) fn report(sent: Sent, kind: Kind, done: &str, nonce: Option<&LockNonc
 pub(crate) fn finish(
     keys: &KeyArgs,
     sent: Sent,
-    kind: Kind,
     done: &str,
     c: &Commitment,
-    nonce: Option<&LockNonce>,
     seed: Option<&WalletSeed>,
 ) -> Result<(), String> {
-    if report(sent, kind, done, nonce) {
+    if report(sent, done) {
         return keys.write_outputs(c, seed);
     }
     if keys.key_file.is_some() {

@@ -6,18 +6,14 @@
 #   examples/c-mnemonic.sh
 #
 # Everything derives from the wallet, so the wallet backup is the only
-# backup, and the update lock needs no passphrase. It walks the registry
-# account through its lifecycle:
+# backup. `register` self-checks the keys, creates the registry PDA
+# [b"registry", wallet] and stores the root, taking a refundable deposit.
+# `status` reads the PDA, so anyone can check it with the key file, which
+# holds public keys only.
 #
-#   (no account) ──register──▶ Registered(root v1) ──update──▶ Registered(root v2)
-#        ▲                                                            │
-#        └──────────────────────────close─────────────────────────────┘
-#
-# `register` self-checks the keys, creates the registry PDA
-# [b"registry", wallet] and stores the root and an update lock, taking a
-# refundable deposit. `update` and `close` reveal the lock's unlock, which
-# only the wallet seed can derive. `status` reads the PDA, so anyone can
-# check it with the key file, which holds public keys only.
+# Then it closes the registry, authorized by the ML-DSA-44 key that the
+# wallet derives. The wallet pays: a separate fee payer would not fit.
+# `update` is shown in c-keypair.sh; see docs/USAGE.md, "After registering".
 #
 # DEMO ONLY: the mnemonic below is a public BIP39 test vector: never use it
 # for a real wallet. The CLI reads it from a file that only you can read (or
@@ -43,10 +39,11 @@ step "Store the seeds of the derived keys (add --secret-format secret-key for se
 run "$KEYGEN" root --mnemonic wallet.mnemonic --secret-dir pq-secrets --secret-format seed
 run ls pq-secrets
 
-step "Update: rotate to one key each of ML-DSA-44 and FN-DSA-R3-512"
-run "$CLI" update "${SIGN[@]}" "${NET[@]}" --keys 0x0101,0x0201 --key-file keys-v2.json
-run "$CLI" status "${NET[@]}" --key-file keys-v2.json
-run "$KEYGEN" check-key-file keys-v2.json
+step "Close: the wallet pays, so it needs some SOL"
+run "$KEYGEN" check-key-file keys-v1.json | tee key-file.out
+WALLET="$(field wallet: key-file.out)"
+fund "$WALLET"
 
-step "Close the registry and get the deposit back"
-run "$CLI" close "${SIGN[@]}" "${NET[@]}"
+step "Close the registry: the deposit goes back to the wallet"
+run "$CLI" close --mnemonic wallet.mnemonic "${NET[@]}" --registered-key-file keys-v1.json
+run "$CLI" status "${NET[@]}" --wallet "$WALLET"

@@ -4,8 +4,8 @@
 
 mod verbose;
 
+mod authorize;
 mod chain;
-mod lock;
 mod session;
 
 use {
@@ -16,14 +16,14 @@ use {
     solana_pq_key_registry_cli_common::{
         keys::KeyArgs, parse_root, read_key_file, wallet::WalletArgs,
     },
-    solana_pq_key_registry_interface::lock::LockNonce,
-    solana_pq_key_registry_keys::keyfile::{decode_base64, encode_base64},
+    solana_pq_key_registry_interface::authorization::{close_message, update_message},
+    solana_pq_key_registry_keys::keyfile::encode_base64,
     std::{path::PathBuf, process::ExitCode},
 };
 
 use crate::{
-    lock::{LockArgs, NewLockArgs, SeedOrPassphrase},
-    session::{finish, report, Kind, Session},
+    authorize::AuthorizationArgs,
+    session::{finish, report, Session},
     verbose::vprintln,
 };
 
@@ -51,26 +51,15 @@ struct SendArgs {
     net: NetArgs,
     #[command(flatten)]
     signer: SignerArgs,
-    #[command(flatten)]
-    lock: LockArgs,
-    /// The nonce of the new update lock (16 bytes, base64, not a durable
-    /// nonce), as `--sign-only` printed it, to rebuild the same transaction.
-    /// Needs the `--blockhash` printed with it, which bounds its use: a recent
-    /// blockhash expires, and with `--nonce` the nonce account must still hold
-    /// it.
-    /// Default: a fresh random one. Never use a lock nonce that an earlier
-    /// transaction has used: its unlock is public.
-    #[arg(long, value_parser = parse_nonce, requires = "blockhash")]
-    lock_nonce: Option<LockNonce>,
 }
 
-/// Arguments of `update`: those of `register`, and a new passphrase.
+/// Arguments of `update`: those of `register`, and the registered keys.
 #[derive(Args)]
 struct UpdateArgs {
     #[command(flatten)]
     send: SendArgs,
     #[command(flatten)]
-    new_lock: NewLockArgs,
+    authorization: AuthorizationArgs,
 }
 
 #[derive(Subcommand)]
@@ -82,11 +71,12 @@ enum Command {
     /// always the one this command has just rebuilt and self-checked.
     Register(SendArgs),
     /// Self-check every key, then replace the wallet's registered root with
-    /// the resulting one and set a fresh update lock. Takes no root as input,
-    /// like `register`. With the same keys, it only rotates the lock.
+    /// the resulting one. Takes no root as input, like `register`. The
+    /// ML-DSA-44 key of the registered root authorizes it.
     Update(UpdateArgs),
     /// Delete the wallet's registry and reclaim its rent deposit. The wallet
-    /// then has no registered root.
+    /// then has no registered root. The ML-DSA-44 key of the registered root
+    /// authorizes it.
     Close {
         #[command(flatten)]
         net: NetArgs,
@@ -98,7 +88,7 @@ enum Command {
         #[arg(long)]
         destination: Option<Address>,
         #[command(flatten)]
-        lock: LockArgs,
+        authorization: AuthorizationArgs,
     },
     /// Show a wallet's registered root. Needs no secret. With `--key-file`
     /// or `--root`, fails unless the registered root matches.
@@ -117,12 +107,6 @@ enum Command {
     },
 }
 
-fn parse_nonce(s: &str) -> Result<LockNonce, String> {
-    decode_base64(s)
-        .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| "lock nonce must be 16 bytes, base64".into())
-}
-
 fn register(args: SendArgs) -> Result<(), String> {
     let s = Session::open(&args.net, &args.keys.wallet, &args.signer)?;
     if let Some(reg) = s.client.fetch(&s.wallet)? {
@@ -131,31 +115,22 @@ fn register(args: SendArgs) -> Result<(), String> {
             encode_base64(reg.root.as_ref())
         ));
     }
+    s.client
+        .check_authorization_fits(&s.wallet, &args.keys.keys)?;
     let c = args
         .keys
         .checked_commitment(&s.wallet, s.seed.as_ref(), verbose::is_verbose())?;
     let root = c.root();
     vprintln!("root:     {}", encode_base64(root.as_ref()));
     vprintln!("keys:     {}", args.keys.keys);
-    let secret = args.lock.secret(&s.wallet, true)?;
-    let (nonce, lock) =
-        SeedOrPassphrase::new(s.seed.as_ref(), secret.as_ref())?.next(args.lock_nonce);
-    let sent = s.client.create(&s.auth(), root, nonce, lock)?;
-    finish(
-        &args.keys,
-        sent,
-        Kind::Register,
-        "registered",
-        &c,
-        Some(&nonce),
-        s.seed.as_ref(),
-    )
+    let sent = s.client.create(&s.auth(), root)?;
+    finish(&args.keys, sent, "registered", &c, s.seed.as_ref())
 }
 
 fn update(
     UpdateArgs {
         send: args,
-        new_lock,
+        authorization,
     }: UpdateArgs,
 ) -> Result<(), String> {
     let s = Session::open(&args.net, &args.keys.wallet, &args.signer)?;
@@ -163,7 +138,8 @@ fn update(
         .client
         .fetch(&s.wallet)?
         .ok_or("not registered; use `register`")?;
-    let opened = args.lock.open(&s, &current)?;
+    s.client
+        .check_authorization_fits(&s.wallet, &args.keys.keys)?;
     let c = args
         .keys
         .checked_commitment(&s.wallet, s.seed.as_ref(), verbose::is_verbose())?;
@@ -172,33 +148,24 @@ fn update(
     vprintln!("new root: {}", encode_base64(root.as_ref()));
     vprintln!("keys:     {}", args.keys.keys);
     if root == current.root {
-        println!("root unchanged; rotating the update lock");
+        // Nothing to authorize: an `Update` to the same root would only cost
+        // its fee and publish the authorizing public key.
+        println!("root unchanged: nothing sent");
+        if args.signer.sign_only() {
+            // As in `finish`: otherwise the run without `--sign-only` would
+            // fail, as it never overwrites what this one wrote.
+            return Ok(());
+        }
+        return args.keys.write_outputs(&c, s.seed.as_ref());
     }
-    let new_secret = new_lock.secret(&s.wallet)?;
-    let (nonce, next_lock) = SeedOrPassphrase::new(
-        s.seed.as_ref(),
-        new_secret.as_ref().or(opened.secret.as_ref()),
-    )?
-    .next(args.lock_nonce);
-    if nonce == current.lock_nonce {
-        return Err("--lock-nonce is the current one: its unlock is already public".into());
-    }
-    let sent = s.client.update(
-        &s.auth(),
-        root,
-        Hash::new_from_array(*opened.unlock),
-        nonce,
-        next_lock,
-    )?;
-    finish(
-        &args.keys,
-        sent,
-        Kind::Update,
-        "updated",
-        &c,
-        Some(&nonce),
-        s.seed.as_ref(),
-    )
+    s.client
+        .wait_past_slot(u64::from_le_bytes(current.updated_slot))?;
+    let expiry = authorization.expiry(&s, &current)?;
+    let message =
+        update_message(&s.client.program_id(), &current, &expiry.lifetime, &root).concat();
+    let authorized = authorization.authorize(&s, &current, &expiry, &message)?;
+    let sent = s.client.update(&s.auth(), root, authorized)?;
+    finish(&args.keys, sent, "updated", &c, s.seed.as_ref())
 }
 
 fn run(cli: Cli) -> Result<(), String> {
@@ -210,23 +177,24 @@ fn run(cli: Cli) -> Result<(), String> {
             wallet,
             signer,
             destination,
-            lock,
+            authorization,
         } => {
             let s = Session::open(&net, &wallet, &signer)?;
             let current = s.client.fetch(&s.wallet)?.ok_or("not registered")?;
-            let opened = lock.open(&s, &current)?;
+            s.client
+                .wait_past_slot(u64::from_le_bytes(current.updated_slot))?;
             let destination = destination.unwrap_or(s.wallet);
-            let sent = s.client.close(
-                &s.auth(),
-                &destination,
-                Hash::new_from_array(*opened.unlock),
-            )?;
-            report(
-                sent,
-                Kind::Close,
-                &format!("closed, deposit sent to {destination}"),
-                None,
-            );
+            let expiry = authorization.expiry(&s, &current)?;
+            let message = close_message(
+                &s.client.program_id(),
+                &current,
+                &expiry.lifetime,
+                &destination.to_bytes(),
+            )
+            .concat();
+            let authorized = authorization.authorize(&s, &current, &expiry, &message)?;
+            let sent = s.client.close(&s.auth(), &destination, authorized)?;
+            report(sent, &format!("closed, deposit sent to {destination}"));
             Ok(())
         }
         Command::Status {
@@ -312,48 +280,20 @@ mod tests {
         ]));
     }
 
-    /// A lock nonce is 16 bytes, only for `register` and `update`, and only
-    /// together with the blockhash that bounds its use, also with `--nonce`.
+    /// `--sign-only` and `--signer` exclude each other, and
+    /// `--nonce-authority` needs `--nonce`.
     #[test]
-    fn lock_nonce_needs_a_blockhash_and_fits_register_and_update() {
+    fn sign_only_excludes_signer() {
         let a = "HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk";
-        let nonce = encode_base64(&[7; 16]);
-        let ok = |cmd: &str, extra: &[&str]| {
-            Cli::try_parse_from(
-                ["x", cmd, "--wallet-address", a, "--lock-passphrase", "f"]
-                    .iter()
-                    .chain(extra),
-            )
-            .is_ok()
+        let ok = |extra: &[&str]| {
+            Cli::try_parse_from(["x", "close", "--wallet-address", a].iter().chain(extra)).is_ok()
         };
-        let hash = a;
-        for cmd in ["register", "update"] {
-            assert!(
-                ok(cmd, &["--lock-nonce", &nonce, "--blockhash", hash]),
-                "{cmd}"
-            );
-            assert!(!ok(cmd, &["--lock-nonce", &nonce]), "{cmd}");
-            assert!(!ok(cmd, &["--lock-nonce", &nonce, "--nonce", a]), "{cmd}");
-            assert!(
-                ok(
-                    cmd,
-                    &["--lock-nonce", &nonce, "--nonce", a, "--blockhash", hash]
-                ),
-                "{cmd}"
-            );
-            assert!(!ok(cmd, &["--nonce-authority", a]), "{cmd}");
-            let short = encode_base64(&[7; 15]);
-            assert!(
-                !ok(cmd, &["--lock-nonce", &short, "--blockhash", hash]),
-                "{cmd}"
-            );
-        }
-        assert!(!ok("close", &["--lock-nonce", &nonce, "--blockhash", hash]));
-        // `--sign-only` and `--signer` exclude each other.
         let sig = solana_signature::Signature::default().to_string();
         let signer = format!("{a}={sig}");
-        assert!(ok("close", &["--sign-only"]));
-        assert!(ok("close", &["--signer", &signer]));
-        assert!(!ok("close", &["--sign-only", "--signer", &signer]));
+        assert!(ok(&["--sign-only"]));
+        assert!(ok(&["--signer", &signer]));
+        assert!(!ok(&["--sign-only", "--signer", &signer]));
+        assert!(ok(&["--nonce", a, "--nonce-authority", a]));
+        assert!(!ok(&["--nonce-authority", a]));
     }
 }

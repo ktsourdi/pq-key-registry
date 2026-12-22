@@ -8,7 +8,6 @@ repository = { workspace = true }
 version = { workspace = true }
 
 [dependencies]
-argon2 = { workspace = true }
 base64 = { workspace = true }
 # Exact pins and the reason for them: see the root Cargo.toml.
 hex = { workspace = true }
@@ -26,7 +25,6 @@ solana-hash = { workspace = true }
 solana-keypair = { workspace = true }
 solana-signer = { workspace = true }
 tide-fn-dsa = { workspace = true }
-unicode-normalization = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]

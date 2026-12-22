@@ -13,7 +13,6 @@ use {
     solana_pq_key_registry_interface::{
         error::RegistryError,
         instruction,
-        lock::lock_of,
         state::{Registry, ACCOUNT_LEN, ACCOUNT_VERSION},
     },
     solana_program_error::ProgramError,
@@ -22,55 +21,50 @@ use {
 
 #[test]
 fn create_update_close() {
-    let env = setup();
+    let mut env = setup();
 
     // Create.
-    let acct = env.registered(h(7));
+    let acct = env.registered(env.root);
     assert_eq!(acct.owner, env.program_id);
     assert_eq!(acct.lamports, env.rent());
+    let created = Registry {
+        account_version: ACCOUNT_VERSION,
+        bump: env.bump,
+        wallet: env.wallet.to_bytes(),
+        root: env.root,
+        updated_slot: FIRST_SLOT.to_le_bytes(),
+    };
+    assert_eq!(Registry::from_bytes(&acct.data).unwrap(), &created);
+
+    // Update, to the root of another key: only that key authorizes from now.
+    let next = Owner::new(2);
+    let next_root = next.root(&env.wallet);
+    let (r, updated) = env.update(&env.update_ix(env.wallet, next_root, &acct), &acct);
+    assert_eq!(r, ProgramResult::Success);
     assert_eq!(
-        Registry::from_bytes(&acct.data).unwrap(),
+        Registry::from_bytes(&updated.data).unwrap(),
         &Registry {
-            account_version: ACCOUNT_VERSION,
-            bump: env.bump,
-            wallet: env.wallet.to_bytes(),
-            root: h(7),
-            lock_nonce: NONCE_0,
-            lock: lock_of(UNLOCK_0.as_bytes()),
+            root: next_root,
+            updated_slot: env.slot().to_le_bytes(),
+            ..created
         }
     );
-
-    // Update: opens the first lock and sets the next.
-    let r = env.mollusk.process_instruction(
-        &env.update_ix(env.wallet, h(8), UNLOCK_0),
-        &[(env.wallet, system_account(SOL)), (env.registry, acct)],
-    );
-    assert_eq!(r.program_result, ProgramResult::Success);
-    let acct = r.get_account(&env.registry).unwrap().clone();
-    let reg = Registry::from_bytes(&acct.data).unwrap();
-    assert_eq!(
-        (reg.root, reg.lock_nonce, reg.lock),
-        (h(8), NONCE_1, lock_of(UNLOCK_1.as_bytes()))
-    );
-
-    // The revealed unlock no longer opens anything.
+    // `Update` and `Close` refuse a registry updated in the current slot.
+    env.mollusk.warp_to_slot(env.slot().saturating_add(1));
     let dest = Address::new_unique();
-    let r = env.mollusk.process_instruction(
-        &env.close_ix(env.wallet, dest, UNLOCK_0),
-        &[
-            (env.wallet, system_account(SOL)),
-            (env.registry, acct.clone()),
-            (dest, system_account(5)),
-        ],
+    let close = env.close_ix(env.wallet, dest, &updated);
+    assert_eq!(
+        env.close(&close, &updated, dest),
+        custom(RegistryError::KeyNotInRoot)
     );
-    assert_eq!(r.program_result, custom(RegistryError::WrongUnlock));
 
     // Close.
+    env.owner = next;
     let r = env.mollusk.process_instruction(
-        &env.close_ix(env.wallet, dest, UNLOCK_1),
+        &env.close_ix(env.wallet, dest, &updated),
         &[
             (env.wallet, system_account(SOL)),
-            (env.registry, acct),
+            (env.registry, updated),
             (dest, system_account(5)),
         ],
     );
@@ -102,26 +96,34 @@ fn create_needs_the_deposit_at_the_registry() {
 
 #[test]
 fn create_rejects_bad_input() {
-    let env = setup();
+    let mut env = setup();
     assert_eq!(
         env.create(env.funded(), h(0)).0,
         custom(RegistryError::ZeroRoot)
     );
     assert_eq!(
-        env.create(env.registered(h(7)), h(9)).0,
+        {
+            let registered = env.registered(h(7));
+            env.create(registered, h(9)).0
+        },
         custom(RegistryError::AlreadyInitialized)
     );
 
-    // The zero lock.
+    // Data that is too short.
+    let mut ix = env.create_ix(env.wallet, h(7));
+    ix.data.pop();
     let r = env.mollusk.process_instruction(
-        &instruction::create(&env.program_id, &env.wallet, h(7), NONCE_0, h(0)),
+        &ix,
         &[
             (env.wallet, system_account(SOL)),
             (env.registry, env.funded()),
             keyed_account_for_system_program(),
         ],
     );
-    assert_eq!(r.program_result, custom(RegistryError::ZeroLock));
+    assert_eq!(
+        r.program_result,
+        ProgramResult::Failure(ProgramError::InvalidInstructionData)
+    );
 
     // The registry of another wallet.
     let other = Address::new_unique();
@@ -209,27 +211,11 @@ fn create_needs_an_empty_system_account() {
 }
 
 #[test]
-fn update_with_the_same_root_rotates_the_lock() {
-    let env = setup();
-    let acct = env.registered(h(7));
-    let r = env.mollusk.process_instruction(
-        &env.update_ix(env.wallet, h(7), UNLOCK_0),
-        &[(env.wallet, system_account(SOL)), (env.registry, acct)],
-    );
-    assert_eq!(r.program_result, ProgramResult::Success);
-    let reg = Registry::from_bytes(&r.get_account(&env.registry).unwrap().data).unwrap();
-    assert_eq!(
-        (reg.root, reg.lock_nonce, reg.lock),
-        (h(7), NONCE_1, lock_of(UNLOCK_1.as_bytes()))
-    );
-}
-
-#[test]
 fn close_to_the_wallet() {
-    let env = setup();
-    let acct = env.registered(h(7));
+    let mut env = setup();
+    let acct = env.registered(env.root);
     let r = env.mollusk.process_instruction(
-        &env.close_ix(env.wallet, env.wallet, UNLOCK_0),
+        &env.close_ix(env.wallet, env.wallet, &acct),
         &[(env.wallet, system_account(SOL)), (env.registry, acct)],
     );
     assert_eq!(r.program_result, ProgramResult::Success);
@@ -242,11 +228,11 @@ fn close_to_the_wallet() {
 
 #[test]
 fn close_refuses_to_overflow_the_destination() {
-    let env = setup();
-    let acct = env.registered(h(7));
+    let mut env = setup();
+    let acct = env.registered(env.root);
     let dest = Address::new_unique();
     let r = env.mollusk.process_instruction(
-        &env.close_ix(env.wallet, dest, UNLOCK_0),
+        &env.close_ix(env.wallet, dest, &acct),
         &[
             (env.wallet, system_account(SOL)),
             (env.registry, acct),
@@ -265,15 +251,8 @@ fn create_with_deposit_funds_and_registers() {
     let payer = Address::new_unique();
     let rent = env.rent();
     let register = |prefund: u64, deposit: u64| {
-        let ixs = instruction::create_with_deposit(
-            &env.program_id,
-            &payer,
-            &env.wallet,
-            deposit,
-            h(7),
-            NONCE_0,
-            lock_of(UNLOCK_0.as_bytes()),
-        );
+        let ixs =
+            instruction::create_with_deposit(&env.program_id, &payer, &env.wallet, deposit, h(7));
         env.transaction(
             &ixs,
             &[
@@ -313,26 +292,15 @@ fn create_with_deposit_funds_and_registers() {
 
 #[test]
 fn close_and_create_again_in_one_transaction() {
-    let env = setup();
-    let acct = env.registered(h(7));
+    let mut env = setup();
+    let acct = env.registered(env.root);
     let rent = env.rent();
     // Close to the wallet, which pays the deposit of the new registration
     // from the refund.
-    let [deposit, create] = instruction::create_with_deposit(
-        &env.program_id,
-        &env.wallet,
-        &env.wallet,
-        rent,
-        h(9),
-        NONCE_1,
-        lock_of(UNLOCK_1.as_bytes()),
-    );
+    let [deposit, create] =
+        instruction::create_with_deposit(&env.program_id, &env.wallet, &env.wallet, rent, h(9));
     let r = env.transaction(
-        &[
-            env.close_ix(env.wallet, env.wallet, UNLOCK_0),
-            deposit,
-            create,
-        ],
+        &[env.close_ix(env.wallet, env.wallet, &acct), deposit, create],
         &[
             (env.wallet, system_account(SOL)),
             (env.registry, acct),
@@ -350,8 +318,7 @@ fn close_and_create_again_in_one_transaction() {
             bump: env.bump,
             wallet: env.wallet.to_bytes(),
             root: h(9),
-            lock_nonce: NONCE_1,
-            lock: lock_of(UNLOCK_1.as_bytes()),
+            updated_slot: (FIRST_SLOT + 1).to_le_bytes(),
         }
     );
     assert_eq!(r.get_account(&env.wallet).unwrap().lamports, SOL);

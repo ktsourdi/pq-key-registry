@@ -89,6 +89,15 @@ impl<'a> EncodedKeySet<'a> {
         Ok(Self(bytes))
     }
 
+    /// Parses the key set that `bytes` starts with, and returns it with the
+    /// bytes after it.
+    pub fn split_prefix(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), KeySetError> {
+        let &n = bytes.first().ok_or(KeySetError::Empty)?;
+        let len = (n as usize).saturating_mul(ENTRY_LEN).saturating_add(1);
+        let (key_set, rest) = bytes.split_at_checked(len).ok_or(KeySetError::BadLength)?;
+        Ok((Self::parse(key_set)?, rest))
+    }
+
     pub fn as_bytes(&self) -> &'a [u8] {
         self.0
     }

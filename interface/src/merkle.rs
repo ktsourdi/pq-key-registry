@@ -15,6 +15,11 @@
 //! sits at each leaf and that every other leaf is empty. The tree has fixed
 //! height [`TREE_HEIGHT`]; a proof is exactly `TREE_HEIGHT` siblings, ordered
 //! from the leaf upwards.
+//!
+//! Keys take the first leaves, so a sibling whose subtree starts at or after
+//! leaf `key_set.len()` is the root of a subtree of empty leaves, a constant.
+//! A compact proof leaves those siblings out ([`compact_proof`],
+//! [`expand_proof`]): it is what `Update` and `Close` carry.
 
 use {
     crate::{
@@ -87,6 +92,56 @@ pub fn tree_root_from_proof(leaf: &Hash, leaf_index: usize, proof: &MerkleProof)
     Some(acc)
 }
 
+/// For each level of the path of `leaf_index`, whether the sibling is the
+/// root of a subtree of empty leaves, when keys take the first `num_keys`
+/// leaves.
+fn empty_siblings(leaf_index: usize, num_keys: usize) -> [bool; TREE_HEIGHT] {
+    let mut idx = leaf_index;
+    let mut width = 1usize;
+    core::array::from_fn(|_| {
+        // The first leaf of the sibling's subtree.
+        let first = (idx ^ 1).saturating_mul(width);
+        idx >>= 1;
+        width = width.saturating_mul(2);
+        first >= num_keys
+    })
+}
+
+/// The siblings of `proof` that [`expand_proof`] cannot compute, from the
+/// leaf upwards.
+pub fn compact_proof(
+    leaf_index: usize,
+    num_keys: usize,
+    proof: &MerkleProof,
+) -> impl Iterator<Item = &Hash> {
+    proof
+        .iter()
+        .zip(empty_siblings(leaf_index, num_keys))
+        .filter_map(|(sibling, empty)| (!empty).then_some(sibling))
+}
+
+/// The proof of `leaf_index` whose siblings that are not roots of empty
+/// subtrees are the 32-byte hashes of `compact`, or `None` if `compact` is
+/// not exactly those.
+pub fn expand_proof(leaf_index: usize, num_keys: usize, compact: &[u8]) -> Option<MerkleProof> {
+    let (siblings, []) = compact.as_chunks::<{ core::mem::size_of::<Hash>() }>() else {
+        return None;
+    };
+    let mut siblings = siblings.iter();
+    let mut proof = [EMPTY_LEAF; TREE_HEIGHT];
+    // The root of a subtree of empty leaves at the current level.
+    let mut empty_root = EMPTY_LEAF;
+    for (sibling, empty) in proof.iter_mut().zip(empty_siblings(leaf_index, num_keys)) {
+        *sibling = if empty {
+            empty_root
+        } else {
+            Hash::new_from_array(*siblings.next()?)
+        };
+        empty_root = node_hash(&empty_root, &empty_root);
+    }
+    siblings.next().is_none().then_some(proof)
+}
+
 /// The check the patched runtime makes before accepting a key for `wallet`:
 /// the key set commits to a key of `scheme`, and the key's leaf, at the
 /// index the key set assigns it, leads through `proof` to a tree whose
@@ -147,6 +202,77 @@ mod tests {
         let other = [3, 1, 1, 1, 2, 1, 3];
         let other = EncodedKeySet::parse(&other).unwrap();
         assert!(!verify(&wallet, &other, SchemeId::FnDsaR3_512, &pk));
+    }
+
+    /// Builds the tree of `leaves` and returns its root and the proof of
+    /// `leaf_index`.
+    fn tree(leaves: &[Hash], leaf_index: usize) -> (Hash, MerkleProof) {
+        let mut level = [EMPTY_LEAF; NUM_LEAVES];
+        level[..leaves.len()].copy_from_slice(leaves);
+        let mut idx = leaf_index;
+        let proof = core::array::from_fn(|_| {
+            let sibling = level[idx ^ 1];
+            // Only the first half, quarter and so on of `level` is the tree.
+            let below = level;
+            for (node, pair) in level.iter_mut().zip(below.chunks(2)) {
+                *node = node_hash(&pair[0], &pair[1]);
+            }
+            idx /= 2;
+            sibling
+        });
+        (level[0], proof)
+    }
+
+    #[test]
+    fn compact_proofs_leave_out_empty_subtrees() {
+        let leaves: [Hash; NUM_LEAVES] =
+            core::array::from_fn(|i| leaf_hash(SchemeId::MlDsa44, &public_key_hash(&[i as u8])));
+        // (keys, leaf, siblings kept)
+        for (num_keys, leaf_index, kept) in [
+            (1, 0, 0),
+            (2, 0, 1),
+            (2, 1, 1),
+            (3, 0, 2),
+            (3, 2, 1),
+            (4, 3, 2),
+            (5, 0, 3),
+            (5, 4, 1),
+            (17, 16, 1),
+            (17, 0, 5),
+            (NUM_LEAVES, NUM_LEAVES - 1, 5),
+        ] {
+            let (root, proof) = tree(&leaves[..num_keys], leaf_index);
+            assert_eq!(
+                tree_root_from_proof(&leaves[leaf_index], leaf_index, &proof),
+                Some(root)
+            );
+            let mut compact = [0u8; 32 * (TREE_HEIGHT + 1)];
+            let mut len = 0;
+            for sibling in compact_proof(leaf_index, num_keys, &proof) {
+                compact[len..len + 32].copy_from_slice(sibling.as_bytes());
+                len += 32;
+            }
+            assert_eq!(len, 32 * kept, "{num_keys} keys, leaf {leaf_index}");
+            assert_eq!(
+                expand_proof(leaf_index, num_keys, &compact[..len]),
+                Some(proof)
+            );
+            // A sibling too many, too few, or cut short.
+            assert_eq!(
+                expand_proof(leaf_index, num_keys, &compact[..len + 1]),
+                None
+            );
+            assert_eq!(
+                expand_proof(leaf_index, num_keys, &compact[..len + 32]),
+                None
+            );
+            if kept > 0 {
+                assert_eq!(
+                    expand_proof(leaf_index, num_keys, &compact[..len - 32]),
+                    None
+                );
+            }
+        }
     }
 
     /// The tags are length-prefixed: computed independently with Python's

@@ -5,25 +5,30 @@
 //! Binds a wallet address to a Merkle root committing to post-quantum public
 //! keys. See [`docs/PROTOCOL.md`](https://github.com/solana-program/pq-key-registry/blob/main/docs/PROTOCOL.md) for the protocol.
 //!
-//! The program never sees public keys or Merkle proofs: it only stores the
-//! root. Proofs are checked by the patched runtime after Q-day. `Update` and
-//! `Close` also need the unlock of the stored update lock, so a forged
-//! ed25519 signature alone cannot change or delete a registered root.
+//! The program stores only the root. `Update` and `Close` also need an
+//! ML-DSA-44 signature by a key of the registered root, which the program
+//! verifies, so a forged ed25519 signature alone cannot change or delete a
+//! registered root.
 
 use {
+    core::mem::MaybeUninit,
     pinocchio::{
         cpi::{Seed, Signer},
         error::ProgramError,
         program_entrypoint,
-        sysvars::{rent::Rent, Sysvar},
+        sysvars::{clock::Clock, rent::Rent, Sysvar},
         AccountView, Address, ProgramResult,
     },
     pinocchio_system::instructions::CreateAccountAllowPrefund,
     solana_hash::Hash,
+    solana_ml_dsa::ml_dsa_44::{Signature, VerifyingKey},
     solana_pq_key_registry_interface::{
+        authorization::{
+            close_message, update_message, Authorization, Message, CLOSE_TAG, UPDATE_TAG,
+        },
         error::RegistryError,
         instruction::{CloseData, CreateData, RegistryInstruction, UpdateData},
-        lock::{lock_of, LockNonce, ZERO_LOCK},
+        key_set::EncodedKeySet,
         merkle::ZERO_ROOT,
         state::{Registry, ACCOUNT_LEN, ACCOUNT_VERSION},
         REGISTRY_SEED,
@@ -43,10 +48,8 @@ pub fn process_instruction(
     instruction_data: &[u8],
 ) -> ProgramResult {
     // The wallet's signature carries into CPI, so without this any program
-    // the wallet signs a transaction for could register its own root and
-    // lock for the wallet, in an inner instruction that wallet previews may
-    // not show, or use an unlock leaked by an expired or dropped transaction
-    // to replace the root or close the registry.
+    // the wallet signs a transaction for could register its own root for the
+    // wallet, in an inner instruction that wallet previews may not show.
     if stack_height() != TRANSACTION_LEVEL_STACK_HEIGHT {
         return Err(err(RegistryError::NotTopLevel));
     }
@@ -57,35 +60,38 @@ pub fn process_instruction(
         wincode::deserialize(&[*discriminant]).map_err(|_| ProgramError::InvalidInstructionData)?;
     match instruction_discriminant {
         RegistryInstruction::Create => {
-            let CreateData {
-                root,
-                lock_nonce,
-                lock,
-            } = CreateData::from_bytes(rest).map_err(|_| ProgramError::InvalidInstructionData)?;
-            process_create(program_id, accounts, root, lock_nonce, lock)
+            let CreateData { root } =
+                CreateData::from_bytes(rest).map_err(|_| ProgramError::InvalidInstructionData)?;
+            process_create(program_id, accounts, root)
         }
         RegistryInstruction::Update => {
+            let (data, key_set_and_proof) = split_fixed::<UpdateData>(rest)?;
             let UpdateData {
                 new_root,
-                unlock,
-                next_lock_nonce,
-                next_lock,
-            } = UpdateData::from_bytes(rest).map_err(|_| ProgramError::InvalidInstructionData)?;
+                authorization,
+            } = UpdateData::from_bytes(data).map_err(|_| ProgramError::InvalidInstructionData)?;
             process_update(
                 program_id,
                 accounts,
                 new_root,
-                unlock,
-                next_lock_nonce,
-                next_lock,
+                authorization,
+                key_set_and_proof,
             )
         }
         RegistryInstruction::Close => {
-            let CloseData { unlock } =
-                CloseData::from_bytes(rest).map_err(|_| ProgramError::InvalidInstructionData)?;
-            process_close(program_id, accounts, unlock)
+            let (data, key_set_and_proof) = split_fixed::<CloseData>(rest)?;
+            let CloseData { authorization } =
+                CloseData::from_bytes(data).map_err(|_| ProgramError::InvalidInstructionData)?;
+            process_close(program_id, accounts, authorization, key_set_and_proof)
         }
     }
+}
+
+/// Splits instruction data into the fixed-length `T` and what follows it, the
+/// key set and the compact proof.
+fn split_fixed<T>(data: &[u8]) -> Result<(&[u8], &[u8]), ProgramError> {
+    data.split_at_checked(core::mem::size_of::<T>())
+        .ok_or(ProgramError::InvalidInstructionData)
 }
 
 fn err(e: RegistryError) -> ProgramError {
@@ -129,15 +135,13 @@ fn check_registry_account(
     Ok(())
 }
 
-/// Checks that `registry` is `wallet`'s initialized registry, that `wallet`
-/// signed and that `unlock` opens the registry's lock, and returns its
+/// Checks that `registry` is `wallet`'s initialized registry and returns its
 /// contents.
 fn load<'r>(
     registry_address: &Address,
     registry_data: &'r mut [u8],
     program_id: &Address,
     wallet: &AccountView,
-    unlock: &Hash,
 ) -> Result<&'r mut Registry, ProgramError> {
     let reg =
         Registry::from_bytes_mut(registry_data).map_err(|_| ProgramError::InvalidAccountData)?;
@@ -157,10 +161,73 @@ fn load<'r>(
     if *registry_address != expected {
         return Err(err(RegistryError::InvalidRegistryAddress));
     }
-    if lock_of(unlock.as_bytes()) != reg.lock {
-        return Err(err(RegistryError::WrongUnlock));
-    }
     Ok(reg)
+}
+
+/// Checks that the key of `authorization` is the ML-DSA-44 key of the root
+/// registered in `reg`, as the key set and the compact proof show.
+fn check_key(
+    reg: &Registry,
+    authorization: &Authorization,
+    key_set_and_proof: &[u8],
+) -> Result<(), ProgramError> {
+    let (key_set, proof) = EncodedKeySet::split_prefix(key_set_and_proof)
+        .map_err(|_| err(RegistryError::InvalidKeySet))?;
+    if !authorization.key_is_registered(reg, &key_set, proof) {
+        return Err(err(RegistryError::KeyNotInRoot));
+    }
+    Ok(())
+}
+
+/// The length of the longest authorization message: the tag's length byte,
+/// the tag, four 32-byte, one 8-byte and one 4-byte fields.
+const MESSAGE_MAX_LEN: usize = 1 + UPDATE_TAG.len() + 4 * 32 + 8 + 4;
+const _: () = assert!(CLOSE_TAG.len() <= UPDATE_TAG.len());
+
+/// Checks that `reg` was not created or last updated in the slot `slot`. So
+/// `Update` moves `updated_slot` forward and the registry never returns to a
+/// state it has been in, and a registry created again after `Close` has a
+/// later `updated_slot` than any state of the closed one: no signature for
+/// one state is good for another.
+fn check_not_updated_this_slot(reg: &Registry, slot: u64) -> ProgramResult {
+    if slot <= u64::from_le_bytes(reg.updated_slot) {
+        return Err(err(RegistryError::UpdatedThisSlot));
+    }
+    Ok(())
+}
+
+/// Checks that `authorization` has not expired for `reg` in the slot `slot`.
+fn check_expiry(reg: &Registry, authorization: &Authorization, slot: u64) -> ProgramResult {
+    if authorization.is_expired(reg, slot) {
+        return Err(err(RegistryError::AuthorizationExpired));
+    }
+    Ok(())
+}
+
+/// Checks the signature of `authorization` on `message`, as
+/// `ML-DSA.Verify(pk, M, sig, ctx = "")` with `M` the concatenation of the
+/// parts of `message`.
+fn check_signature(authorization: &Authorization, message: &Message) -> Result<(), ProgramError> {
+    // Uninitialized: zeroing it would cost compute units, and only the bytes
+    // written below are read.
+    let mut buffer = [MaybeUninit::<u8>::uninit(); MESSAGE_MAX_LEN];
+    let mut rest = &mut buffer[..];
+    for part in message {
+        let (to, after) = rest
+            .split_at_mut_checked(part.len())
+            .ok_or(err(RegistryError::InvalidSignature))?;
+        to.write_copy_of_slice(part);
+        rest = after;
+    }
+    let len = MESSAGE_MAX_LEN.saturating_sub(rest.len());
+    // SAFETY: the loop wrote `buffer[..len]`.
+    let message = unsafe { core::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), len) };
+    let key = VerifyingKey::<false>::ref_from_bytes(&authorization.public_key)
+        .map_err(|_| err(RegistryError::InvalidSignature))?;
+    let signature = Signature::ref_from_bytes(&authorization.signature)
+        .map_err(|_| err(RegistryError::InvalidSignature))?;
+    key.verify(message, signature)
+        .map_err(|_| err(RegistryError::InvalidSignature))
 }
 
 /// Accounts: `[s] wallet`, `[w] registry`, `[] system_program`.
@@ -176,8 +243,6 @@ fn process_create(
     program_id: &Address,
     accounts: &mut [AccountView],
     root: &Hash,
-    lock_nonce: &LockNonce,
-    lock: &Hash,
 ) -> ProgramResult {
     let [wallet, registry, system_program, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -190,9 +255,6 @@ fn process_create(
     }
     if *root == ZERO_ROOT {
         return Err(err(RegistryError::ZeroRoot));
-    }
-    if *lock == ZERO_LOCK {
-        return Err(err(RegistryError::ZeroLock));
     }
     // The runtime lets a program invoke only programs passed to it, and the
     // allocation below is a System Program CPI.
@@ -236,8 +298,7 @@ fn process_create(
     reg.bump = bump;
     reg.wallet = wallet.address().to_bytes();
     reg.root = *root;
-    reg.lock_nonce = *lock_nonce;
-    reg.lock = *lock;
+    reg.updated_slot = Clock::get()?.slot.to_le_bytes();
     Ok(())
 }
 
@@ -246,9 +307,8 @@ fn process_update(
     program_id: &Address,
     accounts: &mut [AccountView],
     new_root: &Hash,
-    unlock: &Hash,
-    next_lock_nonce: &LockNonce,
-    next_lock: &Hash,
+    authorization: &Authorization,
+    key_set_and_proof: &[u8],
 ) -> ProgramResult {
     let [wallet, registry, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -256,27 +316,28 @@ fn process_update(
     check_registry_account(program_id, wallet, registry)?;
     let registry_address = *registry.address();
     let mut registry_data = registry.try_borrow_mut()?;
-    let reg = load(
-        &registry_address,
-        &mut registry_data,
-        program_id,
-        wallet,
-        unlock,
-    )?;
+    let reg = load(&registry_address, &mut registry_data, program_id, wallet)?;
     if *new_root == ZERO_ROOT {
         return Err(err(RegistryError::ZeroRoot));
     }
-    if *next_lock == ZERO_LOCK {
-        return Err(err(RegistryError::ZeroLock));
-    }
-    // This transaction makes `unlock` public, so its lock no longer protects
-    // anything.
-    if *next_lock == reg.lock {
-        return Err(err(RegistryError::LockReused));
-    }
+    let slot = Clock::get()?.slot;
+    check_not_updated_this_slot(reg, slot)?;
+    check_expiry(reg, authorization, slot)?;
+    check_key(reg, authorization, key_set_and_proof)?;
+    check_signature(
+        authorization,
+        &update_message(
+            program_id.as_array(),
+            reg,
+            &authorization.lifetime,
+            new_root,
+        ),
+    )?;
+    // A later slot than any earlier state's, so the signature is good for
+    // this `Update` only. The expiry of the next authorization counts from
+    // this slot.
+    reg.updated_slot = slot.to_le_bytes();
     reg.root = *new_root;
-    reg.lock_nonce = *next_lock_nonce;
-    reg.lock = *next_lock;
     Ok(())
 }
 
@@ -284,28 +345,38 @@ fn process_update(
 fn process_close(
     program_id: &Address,
     accounts: &mut [AccountView],
-    unlock: &Hash,
+    authorization: &Authorization,
+    key_set_and_proof: &[u8],
 ) -> ProgramResult {
     let [wallet, registry, destination, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     check_registry_account(program_id, wallet, registry)?;
-    {
-        let registry_address = *registry.address();
-        let mut registry_data = registry.try_borrow_mut()?;
-        load(
-            &registry_address,
-            &mut registry_data,
-            program_id,
-            wallet,
-            unlock,
-        )?;
-    }
+    // Before the signature, whose verification takes nearly all the compute
+    // units, so that a wrong destination fails cheaply.
     if !destination.is_writable() {
         return Err(ProgramError::InvalidArgument);
     }
     if destination.address() == registry.address() {
         return Err(err(RegistryError::InvalidDestination));
+    }
+    {
+        let registry_address = *registry.address();
+        let mut registry_data = registry.try_borrow_mut()?;
+        let reg = load(&registry_address, &mut registry_data, program_id, wallet)?;
+        let slot = Clock::get()?.slot;
+        check_not_updated_this_slot(reg, slot)?;
+        check_expiry(reg, authorization, slot)?;
+        check_key(reg, authorization, key_set_and_proof)?;
+        check_signature(
+            authorization,
+            &close_message(
+                program_id.as_array(),
+                reg,
+                &authorization.lifetime,
+                destination.address().as_array(),
+            ),
+        )?;
     }
     let lamports = registry.lamports();
     let total = destination

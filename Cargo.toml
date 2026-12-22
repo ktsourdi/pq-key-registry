@@ -30,7 +30,7 @@ config = "scripts/spellcheck.toml"
 solana = "4.4.2"
 
 [workspace.metadata.toolchains]
-nightly = "nightly-2026-07-16"
+nightly = "nightly-2026-09-17"
 
 [workspace.metadata.release]
 pre-release-commit-message = "Publish {{crate_name}} v{{version}}"
@@ -55,15 +55,16 @@ solana-derivation-path = "3"
 solana-instruction = "4"
 solana-instruction-error = "3"
 solana-keypair = "4"
+solana-message = { version = "6", features = ["wincode"] }
 solana-program-error = "3"
-solana-rpc-client = "4"
-solana-rpc-client-api = "4"
+solana-rpc-client = "=5.0.0-alpha.2"
+solana-rpc-client-api = "=5.0.0-alpha.2"
 solana-sha256-hasher = { version = "3.1.0", features = ["sha2"] }
 solana-hash = { version = "4", features = ["copy"] }
 solana-signature = "3"
 solana-signer = "4"
 solana-system-interface = { version = "3.3" }
-solana-transaction = "5.1"
+solana-transaction = "6"
 solana-transaction-error = "4"
 
 # Post-quantum signature backends. Pinned exactly: keygen output must never
@@ -75,15 +76,17 @@ tide-fn-dsa = "=0.5.0"
 ml-dsa = "=0.1.2"
 slh-dsa = "=0.2.0-rc.5"
 
+# On-chain ML-DSA-44 verification. Pinned exactly, like the backends above.
+# EXPERIMENTAL: pre-1.0 and unaudited.
+solana-ml-dsa = "=0.1.0"
+
 # Other cryptography
 aes = "0.8"
-argon2 = "0.5"
 bip39 = "2.2"
 hkdf = "0.13.0"
 hmac = "0.13"
 rand_core = "0.6"
 sha2 = "0.11"
-unicode-normalization = "0.1"
 zeroize = { version = "1.8", features = ["derive"] }
 
 # Utilities
