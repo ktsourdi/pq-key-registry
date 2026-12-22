@@ -6,13 +6,8 @@
 mod common;
 
 use {
-    base64::{engine::general_purpose::STANDARD as BASE64, Engine},
-    common::*,
-    serial_test::serial,
-    solana_address::Address,
-    solana_keypair::Keypair,
-    solana_pq_key_registry_interface::state::ACCOUNT_LEN,
-    solana_signer::Signer,
+    common::*, serial_test::serial, solana_address::Address, solana_keypair::Keypair,
+    solana_pq_key_registry_interface::state::ACCOUNT_LEN, solana_signer::Signer,
 };
 
 #[test]
@@ -36,11 +31,6 @@ fn register_without_the_seed_then_sign_only_and_signer() {
     assert!(!key_file.exists());
     assert!(printed.contains("no key file written"), "{printed}");
     assert_eq!(field(printed, "missing:"), address);
-    let nonce = unsent.lock_nonce();
-    assert!(
-        printed.contains(&format!("--lock-nonce {nonce}")),
-        "{printed}"
-    );
 
     // The wallet signs the message elsewhere; the same command with the
     // printed blockhash and the signature rebuilds the transaction and sends it.
@@ -54,12 +44,11 @@ fn register_without_the_seed_then_sign_only_and_signer() {
         unsent.signature(&f.wallet)
     );
 
-    // The registry holds the wallet, the lock of the passphrase under the
-    // printed nonce, and the rent-exempt deposit; its root is the key file's.
+    // The registry holds the wallet, the root of the imported key and the
+    // rent-exempt deposit; its root is the key file's.
     let (registry, lamports) = f.registry().expect("no registry on chain");
     assert_eq!(registry.wallet, f.wallet.pubkey().to_bytes());
-    assert_eq!(BASE64.encode(registry.lock_nonce), nonce);
-    assert_eq!(registry.lock, f.passphrase_lock(&registry.lock_nonce));
+    assert_eq!(registry.root, f.commitment().root());
     let rent = f
         .rpc
         .get_minimum_balance_for_rent_exemption(ACCOUNT_LEN)
@@ -91,6 +80,12 @@ fn signer_refuses_a_signature_of_another_key() {
     );
     assert!(!out.status.success());
     assert!(text(&out).contains("invalid signature"), "{}", text(&out));
+    // `Create` carries no authorization, so no expiry to repeat.
+    assert!(
+        !text(&out).contains("--authorization-expiry"),
+        "{}",
+        text(&out)
+    );
     // Without a signature at all, the hint is another one.
     let out = register(&f, &["--blockhash", blockhash]);
     assert!(text(&out).contains("missing signature"), "{}", text(&out));
@@ -123,4 +118,30 @@ fn signer_refuses_a_signature_of_another_key() {
     );
     assert!(text(&out).contains("invalid signature"), "{}", text(&out));
     assert!(f.registry().is_none());
+}
+
+/// A key set whose root could not authorize an `Update` or a `Close` is
+/// refused before anything is sent: its registry could never be changed.
+#[test]
+#[serial]
+fn register_and_update_refuse_keys_that_could_not_authorize() {
+    let f = Fixture::new("too-many-keys");
+    f.holder_files();
+    let address = f.wallet.pubkey().to_string();
+    // Nine schemes: the proof of leaf 0 has four siblings.
+    let keys = "0x0101,0x0102,0x0103,0x0201,0x0202,0x0301,0x0302,0x0303,0x0304";
+    let refused = |command: &str| {
+        let out = f.cli(&[command, "--wallet-address", &address, "--keys", keys]);
+        assert!(!out.status.success());
+        assert!(
+            text(&out).contains("could never be replaced or closed"),
+            "{}",
+            text(&out)
+        );
+    };
+    refused("register");
+    assert!(f.registry().is_none());
+    let registry = registered(&f);
+    refused("update");
+    assert_eq!(f.registry().unwrap().0, registry);
 }

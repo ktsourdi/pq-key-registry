@@ -4,6 +4,7 @@ use {
     crate::{backend::SignatureBackend, derive::WalletSeed, keyset::KeySet, Error},
     solana_hash::Hash,
     solana_pq_key_registry_interface::{
+        authorization::{Authorization, LEAF_INDEX, SCHEME},
         merkle::{leaf_hash, node_hash, public_key_hash, registered_root, MerkleProof, EMPTY_LEAF},
         scheme::{SchemeId, NUM_LEAVES, TREE_HEIGHT},
     },
@@ -59,7 +60,6 @@ impl KeyTree {
 /// One committed public key and where it sits in the tree.
 pub struct CommittedKey {
     pub scheme: SchemeId,
-    pub key_index: u16,
     pub leaf_index: usize,
     pub public_key: Vec<u8>,
     /// The key is [imported](ImportedKey), not derived from the wallet seed.
@@ -71,7 +71,6 @@ pub struct CommittedKey {
 /// verifies the signature, as the client holds no secret key.
 pub struct ImportedKey {
     pub scheme: SchemeId,
-    pub key_index: u16,
     pub public_key: Vec<u8>,
     /// The holder's signature of [`SELF_CHECK_MESSAGE`].
     pub self_check_signature: Vec<u8>,
@@ -90,6 +89,38 @@ impl Commitment {
     /// The root to register: binds the wallet, the key set and the tree.
     pub fn root(&self) -> Hash {
         root_of(&self.wallet, &self.key_set, &self.tree)
+    }
+
+    /// The ML-DSA-44 key, which authorizes `Update` and `Close`: every key
+    /// set has it, at leaf 0.
+    pub fn authorizing_key(&self) -> &CommittedKey {
+        let key = &self.keys[LEAF_INDEX];
+        debug_assert_eq!(key.scheme, SCHEME);
+        key
+    }
+
+    /// The authorization of `Update` or `Close` by the ML-DSA-44 key, whose
+    /// signature of the instruction's message is `signature`, with the
+    /// [`Authorization::lifetime`] `lifetime` that the message names, and the
+    /// proof of the key's leaf. The signature is not checked here.
+    pub fn authorization(
+        &self,
+        signature: &[u8],
+        lifetime: [u8; 4],
+    ) -> Result<(Authorization, MerkleProof), Error> {
+        let bad = |what: &str| Error::Backend(format!("{} key: {what}", SCHEME.name()));
+        let key = self.authorizing_key();
+        let authorization = Authorization {
+            // Checked when the commitment was built.
+            public_key: key.public_key[..]
+                .try_into()
+                .map_err(|_| bad("wrong public key length"))?,
+            signature: signature
+                .try_into()
+                .map_err(|_| bad("wrong signature length"))?,
+            lifetime,
+        };
+        Ok((authorization, self.tree.proof(key.leaf_index)))
     }
 }
 
@@ -129,16 +160,13 @@ pub fn checked_commitment_with(
         ));
     }
     for (n, i) in imported.iter().enumerate() {
-        let at = format!("{} key {}", i.scheme.name(), i.key_index);
-        if key_set.leaf_index(i.scheme, i.key_index).is_none() {
+        let at = format!("the {} key", i.scheme.name());
+        if key_set.leaf_index(i.scheme).is_none() {
             return Err(Error::InconsistentImportedKey(format!(
                 "{at} is not in the key set"
             )));
         }
-        if imported[..n]
-            .iter()
-            .any(|j| (j.scheme, j.key_index) == (i.scheme, i.key_index))
-        {
+        if imported[..n].iter().any(|j| j.scheme == i.scheme) {
             return Err(Error::InconsistentImportedKey(format!(
                 "{at} is given twice"
             )));
@@ -146,24 +174,18 @@ pub fn checked_commitment_with(
     }
     let mut leaves = vec![EMPTY_LEAF; NUM_LEAVES];
     let mut keys = Vec::with_capacity(key_set.len());
-    for (i, scheme, k) in key_set.leaves() {
-        let failed = Error::SelfCheckFailed {
-            scheme,
-            key_index: k,
-        };
-        let given = imported
-            .iter()
-            .find(|j| (j.scheme, j.key_index) == (scheme, k));
+    for (i, scheme) in key_set.leaves() {
+        let given = imported.iter().find(|j| j.scheme == scheme);
         let (public_key, signature) = match (given, seed) {
             (Some(j), _) => (j.public_key.clone(), j.self_check_signature.clone()),
             (None, Some(seed)) => {
-                let kp = backend.keypair_from_seed(scheme, &seed.keygen_seed(scheme, k))?;
+                let kp = backend.keypair_from_seed(scheme, &seed.keygen_seed(scheme))?;
                 let sig = backend.sign(scheme, &kp.secret_key, SELF_CHECK_MESSAGE)?;
                 (kp.public_key, sig)
             }
             (None, None) => {
                 return Err(Error::InconsistentImportedKey(format!(
-                    "{} key {k} is neither imported nor derivable: no wallet seed",
+                    "the {} key is neither imported nor derivable: no wallet seed",
                     scheme.name()
                 )))
             }
@@ -171,12 +193,11 @@ pub fn checked_commitment_with(
         if public_key.len() != scheme.public_key_len()
             || !backend.verify(scheme, &public_key, SELF_CHECK_MESSAGE, &signature)
         {
-            return Err(failed);
+            return Err(Error::SelfCheckFailed(scheme));
         }
-        leaves[i] = leaf_hash(scheme, k, &public_key_hash(&public_key));
+        leaves[i] = leaf_hash(scheme, &public_key_hash(&public_key));
         keys.push(CommittedKey {
             scheme,
-            key_index: k,
             leaf_index: i,
             public_key,
             imported: given.is_some(),
@@ -200,17 +221,16 @@ mod tests {
     #[test]
     fn proofs_and_wallet_separation() {
         let wallet = WalletSeed::new([42; 32]);
-        let set = KeySet::uniform(&SchemeId::ALL, 2).unwrap();
+        let set = KeySet::new(SchemeId::ALL).unwrap();
         let c = checked_commitment(&MockBackend, &wallet, &set).unwrap();
         let root = c.root();
 
-        let idx = set.leaf_index(SchemeId::FnDsaR3_512, 1).unwrap();
+        let idx = set.leaf_index(SchemeId::FnDsaR3_512).unwrap();
         assert!(verify_key(
             &root,
             &wallet.address(),
             &set.encoded(),
             SchemeId::FnDsaR3_512,
-            1,
             &public_key_hash(&c.keys[idx].public_key),
             &c.tree.proof(idx)
         ));
@@ -233,13 +253,36 @@ mod tests {
         );
         // The root binds the wallet and the key set, not just the tree.
         assert_ne!(root_of(&[1; 32], &set, &c.tree), root);
-        let more = KeySet::uniform(&SchemeId::ALL, 2)
-            .unwrap()
-            .entries()
-            .map(|(s, n)| (s, n + u8::from(s == SchemeId::MlDsa44)))
-            .collect::<Vec<_>>();
-        let more = KeySet::new(more).unwrap();
-        assert_ne!(root_of(&wallet.address(), &more, &c.tree), root);
+        let fewer = KeySet::new(set.schemes().filter(|s| *s != SchemeId::MlDsa87)).unwrap();
+        assert_ne!(root_of(&wallet.address(), &fewer, &c.tree), root);
+    }
+
+    #[test]
+    fn authorizations_carry_the_key_and_its_proof() {
+        let wallet = WalletSeed::new([42; 32]);
+        let set: KeySet = "0x0101,0x0201,0x0301".parse().unwrap();
+        let c = checked_commitment(&MockBackend, &wallet, &set).unwrap();
+        assert_eq!(c.authorizing_key().scheme, SCHEME);
+        let signature = [7; SCHEME.max_signature_len()];
+        let (a, proof) = c.authorization(&signature, [9; 4]).unwrap();
+        assert_eq!(a.lifetime, [9; 4]);
+        assert_eq!(a.public_key[..], c.keys[0].public_key);
+        assert_eq!(a.signature, signature);
+        let registry = solana_pq_key_registry_interface::state::Registry {
+            account_version: 1,
+            bump: 0,
+            wallet: wallet.address(),
+            root: c.root(),
+            updated_slot: [0; 8],
+        };
+        assert_eq!(proof, c.tree.proof(0));
+        // Three keys: the siblings of leaf 0 are leaf 1 and the node above
+        // leaf 2, and the rest are roots of empty subtrees.
+        let compact = [&proof[0].as_bytes()[..], &proof[1].as_bytes()[..]].concat();
+        assert!(a.key_is_registered(&registry, &set.encoded(), &compact));
+        assert!(!a.key_is_registered(&registry, &set.encoded(), &compact[..32]));
+        // A signature of the wrong length.
+        assert!(c.authorization(&signature[1..], [9; 4]).is_err());
     }
 
     #[test]
@@ -247,18 +290,18 @@ mod tests {
         // Deprecating Falcon is just a smaller key set: the remaining keys
         // are the same leaves, packed into new positions, under a new root.
         let wallet = WalletSeed::new([42; 32]);
-        let full = KeySet::uniform(&SchemeId::ALL, 2).unwrap();
+        let full = KeySet::new(SchemeId::ALL).unwrap();
         let without_falcon = KeySet::new(
-            full.entries()
-                .filter(|(s, _)| !matches!(s, SchemeId::FnDsaR3_512 | SchemeId::FnDsaR3_1024)),
+            full.schemes()
+                .filter(|s| !matches!(s, SchemeId::FnDsaR3_512 | SchemeId::FnDsaR3_1024)),
         )
         .unwrap();
         let a = checked_commitment(&MockBackend, &wallet, &full).unwrap();
         let b = checked_commitment(&MockBackend, &wallet, &without_falcon).unwrap();
         assert_ne!(a.root(), b.root());
-        let ia = full.leaf_index(SchemeId::SlhDsaSha2_128s, 1).unwrap();
+        let ia = full.leaf_index(SchemeId::SlhDsaSha2_128s).unwrap();
         let ib = without_falcon
-            .leaf_index(SchemeId::SlhDsaSha2_128s, 1)
+            .leaf_index(SchemeId::SlhDsaSha2_128s)
             .unwrap();
         assert_ne!(ia, ib);
         assert_eq!(a.tree.leaf(ia), b.tree.leaf(ib));
@@ -267,7 +310,6 @@ mod tests {
             &wallet.address(),
             &without_falcon.encoded(),
             SchemeId::SlhDsaSha2_128s,
-            1,
             &public_key_hash(&b.keys[ib].public_key),
             &b.tree.proof(ib)
         ));
@@ -290,7 +332,7 @@ mod tests {
 
     /// The holder side of an import: a key pair made elsewhere, with its
     /// self-check signature.
-    fn import(scheme: SchemeId, key_index: u16, secret: u8) -> ImportedKey {
+    fn import(scheme: SchemeId, secret: u8) -> ImportedKey {
         let kp = MockBackend
             .keypair_from_seed(scheme, &[secret; 32])
             .unwrap();
@@ -299,7 +341,6 @@ mod tests {
             .unwrap();
         ImportedKey {
             scheme,
-            key_index,
             public_key: kp.public_key,
             self_check_signature: sig,
         }
@@ -308,9 +349,9 @@ mod tests {
     #[test]
     fn imported_keys_sit_beside_derived_ones() {
         let wallet = WalletSeed::new([42; 32]);
-        let set: KeySet = "0x0101=1,0x0201=1,0x0301=1".parse().unwrap();
+        let set: KeySet = "0x0101,0x0201,0x0301".parse().unwrap();
         let derived = checked_commitment(&MockBackend, &wallet, &set).unwrap();
-        let key = import(SchemeId::FnDsaR3_512, 0, 9);
+        let key = import(SchemeId::FnDsaR3_512, 9);
         let pk = key.public_key.clone();
         let c =
             checked_commitment_with(&MockBackend, wallet.address(), Some(&wallet), &set, &[key])
@@ -328,10 +369,10 @@ mod tests {
     #[test]
     fn a_wallet_without_a_seed_imports_every_key() {
         let address = [5; 32];
-        let set: KeySet = "0x0101=1,0x0201=1".parse().unwrap();
+        let set: KeySet = "0x0101,0x0201".parse().unwrap();
         let all = [
-            import(SchemeId::MlDsa44, 0, 1),
-            import(SchemeId::FnDsaR3_512, 0, 2),
+            import(SchemeId::MlDsa44, 1),
+            import(SchemeId::FnDsaR3_512, 2),
         ];
         let c = checked_commitment_with(&MockBackend, address, None, &set, &all).unwrap();
         assert!(c.keys.iter().all(|k| k.imported));
@@ -343,7 +384,7 @@ mod tests {
     #[test]
     fn bad_imports_are_rejected() {
         let wallet = WalletSeed::new([42; 32]);
-        let set: KeySet = "0x0101=1,0x0201=1".parse().unwrap();
+        let set: KeySet = "0x0101,0x0201".parse().unwrap();
         let run = |imported: &[ImportedKey]| {
             checked_commitment_with(
                 &MockBackend,
@@ -353,27 +394,22 @@ mod tests {
                 imported,
             )
         };
-        assert!(run(&[import(SchemeId::MlDsa44, 0, 1)]).is_ok());
+        assert!(run(&[import(SchemeId::MlDsa44, 1)]).is_ok());
         // A signature that does not verify against the public key.
-        let mut k = import(SchemeId::MlDsa44, 0, 1);
+        let mut k = import(SchemeId::MlDsa44, 1);
         k.self_check_signature[0] ^= 1;
-        assert!(matches!(run(&[k]), Err(Error::SelfCheckFailed { .. })));
+        assert!(matches!(run(&[k]), Err(Error::SelfCheckFailed(_))));
         // A signature by another key.
-        let mut k = import(SchemeId::MlDsa44, 0, 1);
-        k.self_check_signature = import(SchemeId::MlDsa44, 0, 2).self_check_signature;
+        let mut k = import(SchemeId::MlDsa44, 1);
+        k.self_check_signature = import(SchemeId::MlDsa44, 2).self_check_signature;
         assert!(run(&[k]).is_err());
         // A public key of the wrong length.
-        let mut k = import(SchemeId::MlDsa44, 0, 1);
+        let mut k = import(SchemeId::MlDsa44, 1);
         k.public_key.pop();
         assert!(run(&[k]).is_err());
         // A key outside the key set, and a key given twice.
-        assert!(run(&[import(SchemeId::MlDsa44, 1, 1)]).is_err());
-        assert!(run(&[import(SchemeId::SlhDsaSha2_128s, 0, 1)]).is_err());
-        assert!(run(&[
-            import(SchemeId::MlDsa44, 0, 1),
-            import(SchemeId::MlDsa44, 0, 2)
-        ])
-        .is_err());
+        assert!(run(&[import(SchemeId::SlhDsaSha2_128s, 1)]).is_err());
+        assert!(run(&[import(SchemeId::MlDsa44, 1), import(SchemeId::MlDsa44, 2)]).is_err());
         // A seed of another wallet.
         assert!(checked_commitment_with(&MockBackend, [1; 32], Some(&wallet), &set, &[]).is_err());
     }

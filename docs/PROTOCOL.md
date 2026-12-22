@@ -11,7 +11,7 @@ program and, later, the patched validator must agree on. The
 - [Key tree](#key-tree)
 - [Self-check](#self-check)
 - [Key file](#key-file)
-- [Update lock](#update-lock)
+- [Update authorization](#update-authorization)
 - [Registry account](#registry-account)
 - [Instructions](#instructions)
 - [Lifecycle and Q-day](#lifecycle-and-q-day)
@@ -45,12 +45,11 @@ All domain tags of v1:
 |---|---|---|
 | `solana-pq-key-registry/v1/master` | HKDF-Extract salt | PRK from the wallet seed |
 | `solana-pq-key-registry/v1/keygen` | HKDF-Expand info | Keygen seed of each key |
-| `solana-pq-key-registry/v1/unlock` | HKDF-Expand info | Unlock secret of the update lock |
-| `solana-pq-key-registry/v1/lock` | `H` | Lock from its unlock secret |
 | `solana-pq-key-registry/v1/leaf` | `H` | Tree leaf |
 | `solana-pq-key-registry/v1/node` | `H` | Inner tree node |
 | `solana-pq-key-registry/v1/root` | `H` | Registered root from wallet, key set and tree root |
-| `solana-pq-key-registry/v1/passphrase` | Argon2id salt | Lock secret from a passphrase |
+| `solana-pq-key-registry/v1/update` | ML-DSA-44 message | Authorization of `Update` |
+| `solana-pq-key-registry/v1/close` | ML-DSA-44 message | Authorization of `Close` |
 
 Two more strings are fixed but are not tags and are never hashed with
 `tag()`: `solana-pq-key-registry/v1/self-check`, the message signed in
@@ -64,11 +63,13 @@ byte the parameter set. `0` means "none". An ID fixes how a derived key pair
 is generated from its seed and how the public key is encoded. IDs are never
 reused: if either changes, the new behavior gets a new ID.
 
-Signing and verification are not part of this spec. The registry program
-stores only a root and never sees a key or a signature, and the self-check
-signs and verifies each key with that key's own implementation. Signature
-formats matter only to the patched runtime and will be fixed per ID when it
-is specified. The signature sizes below are for estimates only.
+Signing and verification are part of this spec for ML-DSA-44 only: the
+program verifies an ML-DSA-44 signature to
+[authorize](#update-authorization) `Update` and `Close`. For every other
+scheme, the self-check signs and verifies each key with that key's own
+implementation, the signature format matters only to the patched runtime and
+will be fixed per ID when it is specified, and the signature size below is
+for estimates only.
 
 | ID | Scheme | pk (B) | sig (B) | keygen seed (B) |
 |---|---|---|---|---|
@@ -131,7 +132,7 @@ unchanged:
 ```text
 PRK  = HKDF-Extract(salt = tag("solana-pq-key-registry/v1/master"), IKM = wallet_seed)
 seed = HKDF-Expand(PRK,
-                   info = tag("solana-pq-key-registry/v1/keygen") ‖ scheme_id:u16 ‖ key_index:u16,
+                   info = tag("solana-pq-key-registry/v1/keygen") ‖ scheme_id:u16,
                    L    = keygen_seed_len(scheme))
 (pk, sk) = Scheme.KeyGen(seed)
 ```
@@ -163,7 +164,7 @@ HKDF uses SHA-256.
 
 ## Imported keys
 
-Deriving every key and the update lock from the wallet seed is the default,
+Deriving every key from the wallet seed is the default,
 and what a wallet should do whenever its client can read the seed: one backup
 covers everything, and the client can check everything it registers.
 
@@ -183,7 +184,7 @@ keys, so a client must not import unless the user asks for it explicitly.
   from the wallet's ed25519 scalar, from shares of it, or from anything else
   a quantum attacker can recover from public data.
 - The [key tree](#key-tree) treats both kinds of key the same. An imported
-  key takes a `(scheme_id, key_index)` slot of the key set like any other,
+  key takes the slot of its scheme in the key set like any other,
   and its leaf is built from its public key in the same way. A tree may hold
   derived and imported keys side by side. Neither the root nor the chain
   records which keys are imported.
@@ -197,21 +198,22 @@ keys, so a client must not import unless the user asks for it explicitly.
   alone. A wallet that needs a threshold after Q-day keeps it in a multisig
   program whose members each register, or holds its imported key under a
   custody scheme that enforces the threshold itself.
-- Imported keys do not change the [update lock](#update-lock). A wallet whose
-  client can read the seed derives it from the seed, even if every key it
-  commits is imported. One whose client cannot uses a
-  [passphrase lock](#passphrase-lock). With imported keys and a passphrase
-  lock the client holds no secret of the wallet: it builds the root from the
-  wallet address, the key set, the public keys and their self-check
-  signatures, and the wallet's signer only signs the transaction with
-  ed25519.
+- `Update` and `Close` are [authorized](#update-authorization) by the
+  ML-DSA-44 key of the registered root, imported or derived. If it is
+  imported, its holder signs the authorization message, and the client
+  verifies the signature. With
+  imported keys only, the client holds no secret of the wallet: it builds
+  the root from the wallet address, the key set, the public keys and their
+  self-check signatures, and the wallet's signer only signs the transaction
+  with ed25519.
 
 ## Key tree
 
-A binary Merkle tree of fixed height 5, so it holds up to 32 keys.
+A binary Merkle tree of fixed height 5, so it has 32 leaves: room for one
+key of each of the 11 schemes, and for schemes added later.
 
 ```text
-leaf      = H(tag("solana-pq-key-registry/v1/leaf") ‖ scheme_id:u16 ‖ key_index:u16 ‖ H(pk))
+leaf      = H(tag("solana-pq-key-registry/v1/leaf") ‖ scheme_id:u16 ‖ H(pk))
 node      = H(tag("solana-pq-key-registry/v1/node") ‖ left ‖ right)
 empty     = [0; 32]                                         (unused leaves)
 tree_root = the node at level 5
@@ -235,38 +237,45 @@ it is registered for, and `key_set` is the encoded [key set](#key-sets).
 - A Merkle proof is exactly 5 sibling hashes, from the leaf up to
   `tree_root`. The leaf's index comes from the key set. Bit `i` of the index
   is 0 if the node at level `i` is a left child (sibling on the right).
+- A compact proof is a proof without the siblings that the key set already
+  determines. Keys take the first leaves, so a sibling whose subtree starts
+  at or after leaf `n`, the number of keys, is the root of a subtree of empty
+  leaves: `e₀ = [0; 32]` at the leaves and `eᵢ₊₁ = H(tag(node) ‖ eᵢ ‖ eᵢ)`
+  above. The compact proof holds the other siblings, from the leaf up: two
+  of them for leaf 0 of the default key set. `Update` and `Close` carry
+  compact proofs.
 - `Create` and `Update` reject an all-zero root. It means nothing to the
   runtime: a real root is a hash output, so the check only catches a client
   that sends an unset buffer.
 
 ### Key sets
 
-Which keys a tree holds is given by a *key set*: a list of
-`(scheme_id, count)` entries, committing keys `0..count` of each scheme.
-A key set always starts with ML-DSA-44: its first entry is `0x0101`, so the
-first key, at leaf 0, is always `(0x0101, 0)`. Schemes are unique, counts are
-non-zero, and the counts add up to at most 32, so it commits between 1 and 32
-keys. Clients and the verification library reject a key set without ML-DSA-44.
-The program never sees a key set, only the root, so it cannot enforce this:
-a root committing to a key set without ML-DSA-44 can be registered, but no
-key can spend with it.
-Leaves are packed from index 0 in canonical order (by `scheme_id`, then
-`key_index`); the remaining leaves are empty. The text form is
-`0x0101=1,0x0201=4,...`.
+Which keys a tree holds is given by a *key set*: a list of schemes,
+committing one key of each. A key set never holds two keys of the same
+scheme. It always starts with ML-DSA-44: its first entry is `0x0101`, the
+lowest ID, so the key at leaf 0 is always the ML-DSA-44 key. Clients and the
+verification library reject a key set without ML-DSA-44, or with a scheme
+listed twice.
+`Create` and `Update` see only the new root, not its key set, so the program
+cannot enforce this when a root is stored: a root committing to a key set
+without ML-DSA-44 can be registered, but no key can spend with it, and it
+can be neither updated nor closed. Clients must check the key set of every
+root they register: the program cannot undo such a mistake.
+Leaves are packed from index 0 in canonical order (by `scheme_id`); the
+remaining leaves are empty. The text form is `0x0101,0x0201,...`.
 
 The root commits to the key set in this encoding:
 
 ```text
-key_set = n:u8 ‖ n × (scheme_id:u16 ‖ count:u8)     (n entries, sorted by scheme_id)
+key_set = n:u8 ‖ n × scheme_id:u16     (n entries, strictly increasing)
 ```
 
-The default key set encodes to 10 bytes: `03 | 01 01 01 | 01 02 01 | 01 03 01`.
+The default key set encodes to 7 bytes: `03 | 01 01 | 01 02 | 01 03`.
 
-Because the root commits to the key set, it fixes which scheme and key index
-sits at each leaf, and that every other leaf is empty. Whoever builds the
-tree cannot hide an extra key in an unused leaf: a spend carries the key set,
-and the runtime accepts a key only at the leaf the key set assigns to its
-scheme and key index.
+Because the root commits to the key set, it fixes which scheme sits at each
+leaf, and that every other leaf is empty. Whoever builds the tree cannot
+hide an extra key in an unused leaf: a spend carries the key set, and the
+runtime accepts a key only at the leaf the key set assigns to its scheme.
 
 With derived keys only, the root is a function of `(wallet_seed, key_set)`;
 the wallet address it binds follows from the seed. With
@@ -278,12 +287,11 @@ The default key set is one key per family:
 
 | Scheme | Why |
 |---|---|
-| ML-DSA-44 | Main FIPS lattice scheme. |
+| ML-DSA-44 | Main FIPS lattice scheme. Also authorizes `Update` and `Close`. |
 | FN-DSA-R3-512 | Smallest signatures, so the cheapest post-Q-day transactions. |
 | SLH-DSA-SHA2-128s | Hash-based, so it survives a break of lattices. |
 
-Each key can sign many times, so one per scheme is enough. A wallet that
-wants spare keys uses a larger key set.
+Each key can sign many times, so one per scheme is enough.
 
 Adding or deprecating schemes needs no protocol change:
 
@@ -295,7 +303,7 @@ Adding or deprecating schemes needs no protocol change:
 
 ### Example: the default key set
 
-How the root of the default key set (`0x0101=1,0x0201=1,0x0301=1`) is built.
+How the root of the default key set (`0x0101,0x0201,0x0301`) is built.
 
 **1. Derive each committed key and hash it into a leaf.**
 
@@ -307,18 +315,17 @@ How the root of the default key set (`0x0101=1,0x0201=1,0x0301=1`) is built.
         ┌───────────────────────┼───────────────────────┐
         │ info = tag(".../keygen")                      │
         │  ‖ scheme_id          │                       │
-        │  ‖ key_index          │                       │
         ▼                       ▼                       ▼
-  seed(0x0101, 0)         seed(0x0201, 0)         seed(0x0301, 0)
+   seed(0x0101)            seed(0x0201)            seed(0x0301)
         │ ML-DSA-44             │ FN-DSA-R3-512         │ SLH-DSA-SHA2-128s
         │ KeyGen                │ KeyGen                │ KeyGen
         ▼                       ▼                       ▼
       pk₀ (1312 B)            pk₁ (897 B)             pk₂ (32 B)
         │                       │                       │
         ▼                       ▼                       ▼
-  leaf₀ = H(tag(".../leaf") ‖ 0x0101 ‖ 0 ‖ H(pk₀))
-  leaf₁ = H(tag(".../leaf") ‖ 0x0201 ‖ 0 ‖ H(pk₁))
-  leaf₂ = H(tag(".../leaf") ‖ 0x0301 ‖ 0 ‖ H(pk₂))
+  leaf₀ = H(tag(".../leaf") ‖ 0x0101 ‖ H(pk₀))
+  leaf₁ = H(tag(".../leaf") ‖ 0x0201 ‖ H(pk₁))
+  leaf₂ = H(tag(".../leaf") ‖ 0x0301 ‖ H(pk₂))
 ```
 
 **2. Place the leaves, hash up 5 levels, and bind the wallet and key set.**
@@ -343,7 +350,7 @@ level 0     leaf₀ leaf₁ leaf₂  0    0     0     0     0   ...  0
    index)    [0]    [1]    [2]   [3]  [4]   [5]   [6]   [7]  ... [31]
 
   every node = H(tag(".../node") ‖ left ‖ right)
-  key_set    = 03 | 01 01 01 | 01 02 01 | 01 03 01
+  key_set    = 03 | 01 01 | 01 02 | 01 03
 ```
 
 **3. The Merkle proof of one key.** The key set puts the FN-DSA key at leaf
@@ -362,8 +369,8 @@ proof = 5 sibling hashes: [leaf₀, n₁,₁, n₂,₁, n₃,₁, n₄,₁]
 
 ## Self-check
 
-The program never sees a public key: `Create` and `Update` store whatever 32
-bytes the wallet signs. A root whose keys cannot be reproduced or do not work
+The program never sees the keys of a new root: `Create` and `Update` store
+whatever 32 bytes they are given. A root whose keys cannot be reproduced or do not work
 would go unnoticed until Q-day, when it can no longer be fixed. So a client
 must self-check every key before registering a root:
 
@@ -392,7 +399,6 @@ verify per key):
 | SLH-DSA-SHA2-128s | ~90 ms |
 | SLH-DSA-SHAKE-128s | ~630 ms |
 | Default key set (3 keys) | ~90 ms |
-| 10 keys each of the three default schemes | ~0.9 s |
 
 ## Key file
 
@@ -408,11 +414,11 @@ spend needs one.
 {
   "format": "solana-pq-key-registry/v1/keys",
   "wallet": "<base58 address>",
-  "keySet": "0x0101=1,0x0201=1,0x0301=1",
+  "keySet": "0x0101,0x0201,0x0301",
   "root": "<base64>",
   "keys": [
-    { "schemeId": "0x0101", "scheme": "MlDsa44", "keyIndex": 0, "publicKey": "<base64>", "imported": false },
-    { "schemeId": "0x0201", "scheme": "FnDsaR3_512", "keyIndex": 0, "publicKey": "<base64>", "imported": true }
+    { "schemeId": "0x0101", "scheme": "MlDsa44", "publicKey": "<base64>", "imported": false },
+    { "schemeId": "0x0201", "scheme": "FnDsaR3_512", "publicKey": "<base64>", "imported": true }
   ]
 }
 ```
@@ -434,97 +440,117 @@ public key, and the secret key is with the key's holder.
 covers it, so a key file cannot be relabeled for another wallet, and it
 says which registry to compare against.
 
-## Update lock
+## Update authorization
 
-`Update` and `Close` need, on top of the wallet's ed25519 signature, a secret
-that only the holder of the wallet seed or of a passphrase can produce. A
-forged ed25519 signature alone cannot change or delete a registered root. A
-wallet whose client cannot read the seed uses a
-[passphrase lock](#passphrase-lock): the same `lock` and `unlock` on chain.
+`Update` and `Close` need, on top of the wallet's ed25519 signature, a
+signature by the ML-DSA-44 key of the registered root. A forged ed25519
+signature alone cannot change or delete a registered root. Every key set has
+exactly one ML-DSA-44 key, at leaf 0, so every root a client registers can
+authorize, and the instruction need not say which key signs.
 
-```text
-unlock = HKDF-Expand(PRK, info = tag("solana-pq-key-registry/v1/unlock") ‖ lock_nonce:[16], L = 32)
-lock   = H(tag("solana-pq-key-registry/v1/lock") ‖ unlock)
-```
-
-`PRK` is the one from [Key derivation](#key-derivation). The registry stores
-`lock_nonce` and `lock`. `Create` sets them. `Update` reveals the current
-`unlock`, which the program checks against `lock`, and stores the next nonce
-and lock. `Close` reveals the current `unlock`.
-
-- `lock_nonce` is 16 fresh random bytes on every `Create` and `Update`. An
-  unlock is public once its transaction is broadcast, so a wallet must never
-  set a lock it has set before, including when it registers again after
-  `Close`. Random nonces ensure that without the wallet keeping any state.
-  Because the nonce is on chain, a wallet restored from its seed reads the
-  nonce and derives the current unlock.
-- The program cannot check that the next lock was derived correctly. A
-  wallet that stores a lock it cannot open loses `Update` and `Close`, and
-  the root it registered stays. The program refuses only two locks:
-  - the all-zero lock (`ZeroLock`), which, like the all-zero root, catches a
-    client that sends an unset buffer;
-  - in `Update`, the lock being opened (`LockReused`), whose unlock the same
-    transaction reveals.
-
-  A client sets only a lock derived exactly as above, from the wallet seed or
-  from a [passphrase](#passphrase-lock), never one it was handed.
-- The lock protects a root only while its unlock is secret, and an unlock is
-  public from the moment its transaction is broadcast, whether or not it
-  lands. From then until a transaction that sets a new lock is finalized,
-  the registry is protected by the wallet's ed25519 signature alone. If the
-  transaction does not land (expired or dropped), its unlock stays valid, so
-  the wallet must send an `Update` with a fresh lock (it may keep the same
-  root) and retry until one is finalized. A wallet must not treat itself as
-  protected while the replacing transaction is unconfirmed.
-  A transaction that is built but left unsent, for example to be signed on
-  another device, already contains its unlock: a client must say so, and
-  the unlock is as exposed as if it had been broadcast once the transaction
-  is shown or stored anywhere others can read it.
-- Known limitation: the unlock is a bearer secret. The program stores only
-  `lock`, a hash of the unlock, so it cannot check that an unlock was made
-  for a particular `new_root` or `next_lock`. Anyone who reads an unlock from
-  a broadcast `Update` or `Close` and can sign as the wallet could reuse it
-  in a transaction of their own. That takes a forged ed25519 signature, so
-  the registry must not be used once ed25519 is suspected to be forgeable:
-  register and update while it is not, and stop sending `Update` and `Close`
-  as soon as forgery is plausible.
-- Cost: 48 bytes in the account and one SHA-256 per `Update` or `Close`. The
-  chain verifies no PQ signature.
-
-### Passphrase lock
-
-A wallet whose client cannot read the seed derives the lock secret from a
-passphrase instead, as an ssh key is protected by one. A wallet whose client
-can read the seed should derive the lock from the seed and use a passphrase
-only when there is none. (The CLI lets a seed wallet choose a passphrase
-anyway; the lock then stays with the passphrase.) A seed has 256 bits of
-entropy and needs no further backup, while a passphrase has far less and is
-one more secret to keep. The
-secret replaces `wallet_seed` in the derivation above, so the wallet needs
-only the passphrase and the nonce on chain to open its current lock:
+The instruction carries the key, its signature and when the authorization
+expires, followed by what shows that the key is in the registered root: the root's encoded
+[key set](#key-sets) and the compact [proof](#key-tree) of the
+key's leaf.
 
 ```text
-salt   = tag("solana-pq-key-registry/v1/passphrase") ‖ wallet:[32]
-secret = Argon2id(password = NFKC(passphrase) as UTF-8, salt,
-                  m = 65536 KiB, t = 3, p = 1, version = 0x13, L = 32)
-PRK    = HKDF-Extract(salt = tag("solana-pq-key-registry/v1/master"), IKM = secret)
+authorization = pk:[1312] ‖ signature:[2420] ‖ lifetime:u32    (3736 bytes)
+proof         = k × sibling:[32]                               (0 ≤ k ≤ 5)
 ```
 
-`unlock` and `lock` follow from `PRK` and `lock_nonce` as above. The
-parameters are frozen like the tags: a passphrase must open its lock years
-later. Memory and passes are the second recommended Argon2id option of
-RFC 9106, section 4 (64 MiB, 3 passes), meant for memory-constrained
-clients. One lane is used instead of the RFC's four, so that the cost does
-not depend on the client's thread count.
+The program checks, in this order:
 
-- The stored lock and its nonce are public, so anyone who can forge the
-  wallet's ed25519 signature can test passphrases against them offline.
-  Argon2id only slows that down. The passphrase needs real entropy, at
-  least about 80 bits: seven words picked at random from a list of 7776, not
-  a phrase a person chose.
-- Whoever knows the passphrase opens every lock of this wallet. A forgotten
-  passphrase loses `Update` and `Close`, and the root stays.
-- It protects the lock only. Keys are never derived from a passphrase.
+1. The registry was not created or last updated in the current slot
+   (`UpdatedThisSlot`).
+2. The authorization has not expired (`AuthorizationExpired`): the current
+   slot is at most `updated_slot + lifetime`.
+3. `key_set` is a canonical key set (`InvalidKeySet`).
+4. The key is in the registered root (`KeyNotInRoot`): the leaf of `pk` as
+   the ML-DSA-44 key, at leaf 0, leads through `proof`, which must hold
+   exactly the siblings of leaf 0 that a compact proof holds, to a
+   `tree_root` for which
+   `H(tag(root) ‖ wallet ‖ key_set ‖ tree_root)` is the registered root. This
+   is the check the patched runtime makes for a spend.
+5. `signature` is the key's signature of the message `M` below
+   (`InvalidSignature`), as FIPS 204 `ML-DSA.Verify(pk, M, signature, ctx)`
+   (Algorithm 3) with an empty `ctx`:
+
+```text
+Update: M = tag("solana-pq-key-registry/v1/update") ‖ program_id:[32] ‖ wallet:[32]
+            ‖ updated_slot:u64 ‖ lifetime:u32 ‖ root:[32] ‖ new_root:[32]
+Close:  M = tag("solana-pq-key-registry/v1/close")  ‖ program_id:[32] ‖ wallet:[32]
+            ‖ updated_slot:u64 ‖ lifetime:u32 ‖ root:[32] ‖ destination:[32]
+```
+
+`updated_slot` and `root` are those of the
+[registry](#registry-account) when the instruction runs, `lifetime` is that
+of the authorization, and `destination` is the address of the account that
+receives the lamports.
+
+- The message names everything the instruction does. Whoever reads a
+  signature from a broadcast transaction, landed or not, and can sign as the
+  wallet can only send that same `Update` or `Close` again: the signature
+  fits no other root, destination, wallet or program.
+- A signature is good once. `Create` and `Update` store the current slot as
+  `updated_slot`, and `Update` and `Close` refuse a registry created or
+  updated in the current slot (`UpdatedThisSlot`). So `Update` moves
+  `updated_slot` forward and a registry never returns to a state it has
+  been in, even with the same root, and a registry created again after
+  `Close` has a later `updated_slot` than any state of the closed one.
+- The message names no cluster: a program cannot read the genesis hash.
+  A signature is good on every cluster where the program ID, the wallet and
+  the registry state match, which in practice means the two sides of a hard
+  fork, or a cluster that cloned the registry account. There, as on its own
+  cluster, only whoever can sign as the wallet can send it.
+- A signature is good for a limited time: through the slot
+  `updated_slot + lifetime`, which the signer chooses. A transaction that does
+  not land (expired or dropped) has still published its authorization, which
+  fits the registry for as long as its state does not change. Until it
+  expires, the same transaction can be sent again with a new blockhash, by
+  the wallet or by whoever can forge the wallet's ed25519 signature. After,
+  nobody can, so an `Update` or `Close` that the wallet gave up on cannot be
+  carried out later. The command line tool sets the expiry 150 slots ahead
+  by default, as long as a recent blockhash lasts. `lifetime` counts slots
+  from `updated_slot` so that it takes 4 bytes, not the 8 of a slot: the
+  transaction has few to spare. An authorization can therefore expire at
+  most 2^32 − 1 slots (about 27 years) after the registry was created or
+  last updated. Each `Update` moves that horizon forward; a registry left
+  without an `Update` for longer can no longer be updated or closed.
+- Only the ML-DSA-44 key of the registered root authorizes. Keys of other
+  schemes cannot, though they can spend. After an `Update`, only the
+  ML-DSA-44 key of the new root authorizes.
+- Signing may be deterministic or hedged (FIPS 204, section 3.4); the
+  program cannot tell. Pre-hashing (HashML-DSA) and a non-empty context are
+  not accepted.
+- An `Update` or `Close` publishes `pk`. From then on the registry is
+  protected by ed25519 and ML-DSA-44 together: an attacker needs to forge
+  both. The other keys of the root stay hidden (the proof holds only
+  hashes), but they do not protect the registry: a break of ML-DSA-44
+  together with a forged ed25519 signature is enough to replace the root,
+  even if the root also commits to a hash-based key.
+- A wallet that loses the ML-DSA-44 key of its registered root loses
+  `Update` and `Close`, and the root stays.
+- Cost: about 1,338,000 compute units, nearly all of them the signature
+  verification, and 3,736 bytes plus the key set and the proof in the
+  transaction. The program verifies with the
+  [`solana-ml-dsa`](https://github.com/blueshift-gg/solana-ml-dsa) crate,
+  which computes Keccak in the program and so needs no syscall. A
+  transaction may ask for at most 1,400,000 compute units, so the
+  verification leaves little room for other instructions in it.
+- Size: `Update` and `Close` need a v1 transaction
+  ([SIMD-0385](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0385-transaction-v1.md)),
+  which holds 4,096 bytes; a legacy or v0 transaction holds 1,232. A v1
+  transaction asks for its compute unit limit and its loaded accounts data
+  size limit in its message, and each is 0 if it does not. With the default
+  key set, an `Update` signed and paid for by the wallet is a transaction of
+  4,056 bytes, and a `Close` of 4,025, or 4,057 to an account other than the
+  wallet. That fits, but little else does: a separate fee payer adds 96
+  bytes and a durable nonce 107, so either takes the transaction over the
+  limit. Each scheme of the key set adds 2 bytes, and each doubling of its
+  schemes a sibling to the proof of leaf 0, 32 bytes: a root of up to 7
+  schemes can authorize. A root of 8 or more schemes cannot, except in a
+  transaction format with a higher limit. The command line tool refuses to
+  register such a root.
 
 ## Registry account
 
@@ -533,7 +559,7 @@ program. It exists only while the wallet has a registered root. Because the
 address is derived from the wallet, the runtime finds a wallet's registry
 without an index.
 
-114 bytes:
+74 bytes:
 
 | Offset | Size | Field |
 |---|---|---|
@@ -541,29 +567,35 @@ without an index.
 | 1 | 1 | `bump` |
 | 2 | 32 | `wallet` |
 | 34 | 32 | `root` |
-| 66 | 16 | `lock_nonce` |
-| 82 | 32 | `lock` |
+| 66 | 8 | `updated_slot:u64`, the slot the last `Create` or `Update` ran in |
+
+`updated_slot` only grows, so it makes every state of a registry distinct
+and an [authorization](#update-authorization) is good for one state only.
 
 Fields are bytes and byte arrays, so there is no alignment padding. The
-account holds the rent-exempt minimum for 114 bytes,
-`(128 + 114) × lamports_per_byte` with the rate from the Rent sysvar. On
+account holds the rent-exempt minimum for 74 bytes,
+`(128 + 74) × lamports_per_byte` with the rate from the Rent sysvar. On
 2026-12-11 the rate was 2,575 on mainnet and devnet, so the deposit was
-623,150 lamports (about 0.00062 SOL); clients should read it from the Rent
+520,150 lamports (about 0.00052 SOL); clients should read it from the Rent
 sysvar or `getMinimumBalanceForRentExemption` rather than hard-code it. This
 is a one-time deposit, not a recurring fee, and `Close` refunds all of it.
 
 ## Instructions
 
-The first byte is the discriminator; the remaining fields are fixed-layout.
+The first byte is the discriminator; the remaining fields are fixed-layout,
+except the key set and the proof, which are last: the key set gives its own
+length and the proof takes the rest of the data. `authorization`, `key_set`
+and `proof` are those of
+[Update authorization](#update-authorization).
 
 | # | Instruction | Data | Accounts |
 |---|---|---|---|
-| 0 | `Create` | `root:[32]`, `lock_nonce:[16]`, `lock:[32]` | `[s] wallet`, `[w] registry`, `system_program` |
-| 1 | `Update` | `new_root:[32]`, `unlock:[32]`, `next_lock_nonce:[16]`, `next_lock:[32]` | `[s] wallet`, `[w] registry` |
-| 2 | `Close` | `unlock:[32]` | `[s] wallet`, `[w] registry`, `[w] destination` |
+| 0 | `Create` | `root:[32]` | `[s] wallet`, `[w] registry`, `system_program` |
+| 1 | `Update` | `new_root:[32]`, `authorization:[3736]`, `key_set`, `proof` | `[s] wallet`, `[w] registry` |
+| 2 | `Close` | `authorization:[3736]`, `key_set`, `proof` | `[s] wallet`, `[w] registry`, `[w] destination` |
 
-- **`Create`** stores a non-zero root and a non-zero first lock in a new
-  registry.
+- **`Create`** stores a non-zero root in a new registry, with the current
+  slot as `updated_slot`.
   It moves no lamports: the PDA must already hold at least the rent-exempt
   minimum, which the client funds with a System Program `Transfer` earlier in
   the same transaction (any account can pay). `Create` then allocates the PDA
@@ -578,22 +610,23 @@ The first byte is the discriminator; the remaining fields are fixed-layout.
 
   ```text
   1. System Program Transfer   payer → registry PDA, the rent-exempt minimum minus what it holds
-  2. Registry Create           [s] wallet, [w] registry, system_program; root, lock_nonce, lock
+  2. Registry Create           [s] wallet, [w] registry, system_program; root
   ```
-- **`Update`** checks that `H(tag(lock) ‖ unlock)` equals the stored lock,
-  then replaces the root, nonce and lock immediately. The new root and the
-  next lock must be non-zero, and the next lock must differ from the stored
-  one: the transaction reveals its unlock, so it would protect nothing.
-- **`Close`** checks the unlock the same way, then deletes the registry and
-  sends its lamports to `destination`, which must not be the registry itself.
+- **`Update`** checks the authorization, then replaces the root immediately
+  and stores the current slot as `updated_slot`. The new root must be
+  non-zero. It may equal the registered one. It fails with `UpdatedThisSlot`
+  in the slot the registry was created or last updated in.
+- **`Close`** checks the authorization, then deletes the registry and sends
+  its lamports to `destination`, which must not be the registry itself. It
+  fails with `UpdatedThisSlot` in the slot the registry was created or last
+  updated in.
 
-Every instruction is authorized by the wallet's ed25519 signature and must be
-an instruction of the transaction itself: invoked through CPI, it fails with
+Every instruction needs the wallet's ed25519 signature and must be an
+instruction of the transaction itself: invoked through CPI, it fails with
 `NotTopLevel`. The wallet's signature carries into CPI, so otherwise any
-program the wallet signs a transaction for could register its own root and
-lock for the wallet, which `Update` and `Close` cannot undo without that
-lock's unlock, or use an unlock leaked by an expired or dropped transaction.
-A PDA signs only through CPI, so PDAs may not register. `Update`
+program the wallet signs a transaction for could register its own root for
+the wallet, which `Update` and `Close` cannot undo without a key of that
+root. A PDA signs only through CPI, so PDAs may not register. `Update`
 and `Close` also check that the registry is owned by the program, is
 initialized, belongs to the signing wallet and sits at its PDA.
 
@@ -602,7 +635,7 @@ Failures that are not specific to the registry return built-in
 
 | Error | Meaning |
 |---|---|
-| `InvalidInstructionData` | Unknown discriminator, or data of the wrong length. |
+| `InvalidInstructionData` | No or an unknown discriminator, or data shorter than the fixed-length fields. |
 | `NotEnoughAccountKeys` | Fewer accounts than the instruction takes. |
 | `MissingRequiredSignature` | The wallet did not sign. |
 | `InvalidArgument` | The registry, or the `Close` destination, is not writable. |
@@ -611,7 +644,7 @@ Failures that are not specific to the registry return built-in
 | `AccountNotRentExempt` | `Create` with less than the deposit at the PDA. |
 | `IllegalOwner` | `Update` or `Close` on an account owned by neither this program nor the System Program. |
 | `InvalidAccountData` | `Update` or `Close` on a program account that is not an initialized registry (wrong length, or `account_version` other than 1). |
-| `ArithmeticOverflow` | `Close` would overflow the destination's lamports; unreachable with the real SOL supply. |
+| `ArithmeticOverflow` | `Close` would overflow the destination's lamports; unreachable in practice. |
 
 Errors from the System Program CPI in `Create` pass through unchanged.
 
@@ -625,25 +658,27 @@ The program's own errors are `ProgramError::Custom(code)`:
 | 3 | `ZeroRoot` | The root is all zeros. |
 | 4 | `WalletMismatch` | The registry belongs to a different wallet. |
 | 5 | `InvalidDestination` | `Close` into the registry itself. |
-| 6 | `WrongUnlock` | The unlock does not hash to the stored lock. |
-| 7 | `ZeroLock` | The lock to store is all zeros. |
-| 8 | `LockReused` | `Update` would store the lock it opens. |
+| 6 | `InvalidKeySet` | The key set of `Update` or `Close` is not a canonical key set. |
+| 7 | `KeyNotInRoot` | The authorizing key is not the ML-DSA-44 key of the registered root. |
+| 8 | `InvalidSignature` | The ML-DSA-44 signature does not verify for the registry's state and this instruction. |
 | 9 | `NotTopLevel` | The instruction was invoked through CPI. |
+| 10 | `UpdatedThisSlot` | `Update` or `Close` in the slot the registry was created or last updated in. |
+| 11 | `AuthorizationExpired` | The authorization of `Update` or `Close` expired in an earlier slot. |
 
 Compute units, measured under Mollusk (`program/benches/compute_units.md`,
 regenerated by `make bench-program`): `Create` costs
-1,924 + 332 × (255 − bump), because the PDA bump search pays for one
+2,026 + 332 × (255 − bump), because the PDA bump search pays for one
 address derivation per candidate. About half of all wallets get bump 255 and
-each lower bump is half as common, so `Create` costs 1,924 for 1 in 2
-wallets, at most 2,588 for 7 in 8 and at most 3,916 for 99 in 100. `Update`
-costs 592 and `Close` 596 (each including the PDA re-derivation and the
-lock's SHA-256).
+each lower bump is half as common, so `Create` costs 2,026 for 1 in 2
+wallets, at most 2,690 for 7 in 8 and at most 4,018 for 99 in 100. `Update`
+and `Close` cost about 1,338,000, a little more or less with the public key
+and the signature, because ML-DSA-44 verification samples by rejection.
 
 ## Lifecycle and Q-day
 
 ```text
-Create ──▶ Registered ──Update (unlock)──▶ Registered (new root, new lock)
-               └──Close (unlock)──▶ (no account, rent refunded)
+Create ──▶ Registered ──Update (PQ signature)──▶ Registered (new root)
+               └──Close (PQ signature)──▶ (no account, rent refunded)
 
 ────────────── Q-day: halt, patch validators, restart ──────────────
   Registry state reverted to a snapshot at a slot chosen at the halt.
@@ -654,30 +689,25 @@ Create ──▶ Registered ──Update (unlock)──▶ Registered (new root,
 There is no feature gate, no on-chain cutoff and no timelock. Once attackers
 can forge ed25519 signatures:
 
-- **Registered wallets keep their roots.** `Update` and `Close` need the
-  current unlock, which comes from the wallet seed or from a passphrase, and
-  an attacker who recovers the signing scalar from the
-  address gets neither. A wallet whose last change came before the attack
-  has the same root in every later snapshot, so for it the choice of
-  snapshot slot does not matter. Registering early protects a wallet whether
-  or not that slot is guessed right.
+- **Registered wallets keep their roots.** `Update` and `Close` need a
+  signature by the ML-DSA-44 key of the registered root, and an attacker who
+  recovers the ed25519 signing scalar from the address gets no such key. A
+  wallet whose last change came before the attack has the same root in every
+  later snapshot, so for it the choice of snapshot slot does not matter.
+  Registering early protects a wallet whether or not that slot is guessed
+  right.
 - **Unregistered wallets are open.** `Create` needs only the wallet's
-  signature, so an attacker can register its own root, with its own lock,
-  for a wallet that has none. Only the rollback undoes that, so for these
-  wallets the snapshot must predate the first forgery. Choosing that slot is
-  a decision made at the halt, outside this program.
-- **Changes during the attack are exposed.** An `Update` or `Close` reveals
-  its unlock as soon as it is broadcast. An attacker who sees it before it
-  lands (the leader, or any node it passes through) can use it with a forged
-  signature to set its own root and lock first. The owner's transaction then
-  fails with `WrongUnlock`, so the owner learns of it at once. Wallets should
-  stop sending `Update` and `Close` once forgeries are suspected. Splitting
-  `Update` into a commitment to `H(unlock ‖ new_root ‖ next_lock)` and a
-  reveal a few slots later would close this, but commitments authorized by
-  ed25519 alone can themselves be forged to replace or crowd out the
-  owner's, so that needs its own design and is not in v1.
+  signature, so an attacker can register its own root for a wallet that has
+  none. Only the rollback undoes that, so for these wallets the snapshot
+  must predate the first forgery. Choosing that slot is a decision made at
+  the halt, outside this program.
+- **Changes during the attack cannot be hijacked.** The authorization of an
+  `Update` or `Close` names the new root or the destination, so an attacker
+  who sees one before it lands (the leader, or any node it passes through)
+  can do no more than send the same instruction, and only until the
+  authorization expires. This holds while ML-DSA-44 does.
 - Legitimate `Create`, `Update` and `Close` after the snapshot slot are
-  discarded too. A wallet keeps the root and lock it had at the snapshot.
+  discarded too. A wallet keeps the root it had at the snapshot.
 - After the restart, the patched validators no longer accept ed25519, so
   these instructions stop working on their own.
 
@@ -687,7 +717,7 @@ This repository covers registration only. For context, the validator patch
 is expected to work as follows:
 
 - **Spend.** A transaction carries
-  `(wallet, key_set, scheme, key_index, pk, proof, pq_signature)` for any
+  `(wallet, key_set, scheme, pk, proof, pq_signature)` for any
   committed key. The runtime loads `registry(wallet)`, checks that it still
   accepts `scheme`, finds the key's leaf index from `key_set` (rejecting a
   key the key set does not list), rebuilds `tree_root` from the leaf and the
@@ -697,12 +727,12 @@ is expected to work as follows:
   That covers SOL, token accounts, stake and every other authority at once.
   No proof of possession is needed beforehand: inclusion in the root the
   owner committed already shows the key is theirs.
-- **Spend size.** The PQ part alone is `key_set + 4 + 160 + pk + sig` bytes.
-  With the default key set (10 bytes) that is at most 1,823 bytes for
-  FN-DSA-R3-512, 3,906 for ML-DSA-44 and 8,062 for SLH-DSA-SHA2-128s. A
+- **Spend size.** The PQ part alone is `key_set + 2 + 160 + pk + sig` bytes.
+  With the default key set (7 bytes) that is at most 1,818 bytes for
+  FN-DSA-R3-512, 3,901 for ML-DSA-44 and 8,057 for SLH-DSA-SHA2-128s. A
   legacy or v0 transaction holds 1,232 bytes, so none of them fits there. A
   v1 transaction, active on mainnet since epoch 1035, holds 4,096:
-  FN-DSA-R3-512 fits with room to spare, ML-DSA-44 leaves 190 bytes for the
+  FN-DSA-R3-512 fits with room to spare, ML-DSA-44 leaves 195 bytes for the
   rest of the transaction (its signatures, account keys and instructions),
   and SLH-DSA-SHA2-128s does not fit. Raising the limit further is a separate
   effort.
@@ -724,11 +754,9 @@ A wallet or SDK that registers roots must:
    a key of.
 3. [Self-check](#self-check) every key and register only the root built from
    that check, never a root received from elsewhere.
-4. Derive every [update lock](#update-lock) from the wallet seed and a fresh
-   random nonce, or, for a wallet without a readable seed, from a
-   [passphrase](#passphrase-lock) the same way, never setting a lock it was
-   handed, and rotate the lock if a transaction that revealed an unlock
-   fails to land, treating the registry as unprotected until the rotation is
-   finalized.
+4. Authorize `Update` and `Close` with the ML-DSA-44 key of the registered
+   root, signing exactly the message of
+   [Update authorization](#update-authorization) for the registry's current
+   state, and keep the ML-DSA-44 key of every root it registers usable.
 5. Keep the key file, or at least the key set if it is not the default. With
    imported keys, always keep the key file.

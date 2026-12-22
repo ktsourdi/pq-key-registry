@@ -15,29 +15,38 @@ pub enum RegistryError {
     WalletMismatch = 4,
     /// `Close` was asked to send the lamports to the registry itself.
     InvalidDestination = 5,
-    /// The unlock does not hash to the registry's stored lock.
-    WrongUnlock = 6,
-    /// The lock to store is the zero lock.
-    ZeroLock = 7,
-    /// `Update` would store the lock it opens, whose unlock it reveals.
-    LockReused = 8,
+    /// The key set of the authorization is not a canonical key set.
+    InvalidKeySet = 6,
+    /// The authorizing key is not the ML-DSA-44 key of the registered root:
+    /// its Merkle proof, with the key set, does not lead to the root.
+    KeyNotInRoot = 7,
+    /// The ML-DSA-44 signature does not verify for the registry's current
+    /// state and this instruction.
+    InvalidSignature = 8,
     /// The instruction was invoked through CPI, not as an instruction of the
     /// transaction itself.
     NotTopLevel = 9,
+    /// `Update` or `Close` in the slot the registry was created or last
+    /// updated in.
+    UpdatedThisSlot = 10,
+    /// The authorization's expiry slot has passed.
+    AuthorizationExpired = 11,
 }
 
 impl RegistryError {
-    pub const ALL: [RegistryError; 10] = [
+    pub const ALL: [RegistryError; 12] = [
         RegistryError::InvalidRegistryAddress,
         RegistryError::AlreadyInitialized,
         RegistryError::Uninitialized,
         RegistryError::ZeroRoot,
         RegistryError::WalletMismatch,
         RegistryError::InvalidDestination,
-        RegistryError::WrongUnlock,
-        RegistryError::ZeroLock,
-        RegistryError::LockReused,
+        RegistryError::InvalidKeySet,
+        RegistryError::KeyNotInRoot,
+        RegistryError::InvalidSignature,
         RegistryError::NotTopLevel,
+        RegistryError::UpdatedThisSlot,
+        RegistryError::AuthorizationExpired,
     ];
 
     /// The error for a `ProgramError::Custom` code, if it is one of ours.

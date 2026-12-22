@@ -1,7 +1,7 @@
 //! Off-chain key derivation and key-tree construction.
 //!
 //! ```text
-//! wallet seed ──HKDF──▶ keygen seed(scheme, key_index)
+//! wallet seed ──HKDF──▶ keygen seed(scheme)
 //!                         ──scheme KeyGen──▶ (pk, sk)
 //!                         ──leaf_hash──▶ leaf ──▶ Merkle root
 //! ```

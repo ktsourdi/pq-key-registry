@@ -1,27 +1,30 @@
 //! The encoded key set the registered root commits to.
 //!
 //! ```text
-//! key_set = n:u8 || n × (scheme_id:u16le || count:u8)     (sorted by scheme_id)
+//! key_set = n:u8 || n × scheme_id:u16le     (strictly increasing)
 //! ```
 //!
-//! For each entry, keys `0..count` of that scheme are committed. Leaves are
-//! packed from index 0 in canonical order (by scheme ID, then key index), so
-//! the key set fixes which key sits at each leaf and that every other leaf is
-//! empty. ML-DSA-44 is mandatory: it is always the first entry, so its key 0
-//! always sits at leaf 0. The default key set encodes to
-//! `03 | 01 01 01 | 01 02 01 | 01 03 01`.
+//! A key set commits to one key of each listed scheme, never two of the same
+//! scheme. Leaf `i` holds the key of the `i`-th scheme, so the key set fixes
+//! which key sits at each leaf and that every other leaf is empty.
+//! ML-DSA-44 is mandatory: it has the lowest ID, so it is always the first
+//! scheme and its key always sits at leaf 0. The default key set encodes to
+//! `03 | 01 01 | 01 02 | 01 03`.
 
 use crate::scheme::{SchemeId, NUM_LEAVES};
 
-/// Bytes per entry: `scheme_id:u16le || count:u8`.
-pub const ENTRY_LEN: usize = 3;
+/// Bytes per entry: `scheme_id:u16le`.
+pub const ENTRY_LEN: usize = 2;
 
 /// The longest encoding: every scheme once.
 pub const MAX_ENCODED_LEN: usize = 1 + ENTRY_LEN * SchemeId::ALL.len();
 
-/// `(scheme_id, count)` of one encoded entry.
-fn entry(e: &[u8]) -> (u16, u8) {
-    (u16::from_le_bytes([e[0], e[1]]), e[2])
+// A key set of every scheme fits in the tree.
+const _: () = assert!(SchemeId::ALL.len() <= NUM_LEAVES);
+
+/// The scheme ID of one encoded entry.
+fn entry(e: &[u8]) -> u16 {
+    u16::from_le_bytes([e[0], e[1]])
 }
 
 /// Why an encoding is not a canonical key set.
@@ -37,10 +40,6 @@ pub enum KeySetError {
     MissingMlDsa44,
     /// A scheme repeats, or IDs are out of order.
     NotIncreasing(SchemeId),
-    /// A scheme has a zero count.
-    ZeroCount(SchemeId),
-    /// The counts add up to more than [`NUM_LEAVES`].
-    TooManyKeys(usize),
 }
 
 impl core::fmt::Display for KeySetError {
@@ -49,12 +48,8 @@ impl core::fmt::Display for KeySetError {
             Self::Empty => f.write_str("key set is empty"),
             Self::BadLength => f.write_str("length does not match the entry count"),
             Self::UnknownScheme(id) => write!(f, "unknown scheme ID 0x{id:04x}"),
-            Self::MissingMlDsa44 => {
-                f.write_str("the first key must be ML-DSA-44 (0x0101); add 0x0101=1")
-            }
+            Self::MissingMlDsa44 => f.write_str("the first key must be ML-DSA-44 (0x0101)"),
             Self::NotIncreasing(s) => write!(f, "{s} is listed twice or out of order"),
-            Self::ZeroCount(s) => write!(f, "{s} has zero keys"),
-            Self::TooManyKeys(n) => write!(f, "{n} keys exceed the tree's {NUM_LEAVES} leaves"),
         }
     }
 }
@@ -64,10 +59,10 @@ impl core::fmt::Display for KeySetError {
 pub struct EncodedKeySet<'a>(&'a [u8]);
 
 impl<'a> EncodedKeySet<'a> {
-    /// Accepts only the canonical encoding: at least one entry, known
-    /// schemes in strictly increasing ID order, non-zero counts, and at most
-    /// [`NUM_LEAVES`] keys in all. The first entry must be ML-DSA-44, the
-    /// lowest ID, so leaf 0 always holds an ML-DSA-44 key.
+    /// Accepts only the canonical encoding: at least one entry, and known
+    /// schemes in strictly increasing ID order, so each at most once. The
+    /// first entry must be ML-DSA-44, the lowest ID, so leaf 0 always holds
+    /// the ML-DSA-44 key.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, KeySetError> {
         let (&n, entries) = bytes.split_first().ok_or(KeySetError::Empty)?;
         if n == 0 {
@@ -77,48 +72,46 @@ impl<'a> EncodedKeySet<'a> {
             return Err(KeySetError::BadLength);
         }
         let mut prev = 0u16;
-        let mut total = 0usize;
         // `chunks`, not `as_chunks`: the SBF toolchain's rustc may predate it.
         // The length check above makes every chunk a full entry.
         for e in entries.chunks(ENTRY_LEN) {
-            let (id, count) = entry(e);
+            let id = entry(e);
             let scheme = SchemeId::from_u16(id).ok_or(KeySetError::UnknownScheme(id))?;
             if id <= prev {
                 return Err(KeySetError::NotIncreasing(scheme));
             }
-            if count == 0 {
-                return Err(KeySetError::ZeroCount(scheme));
-            }
             prev = id;
-            // Cannot overflow (at most 255 entries of at most 255 keys), and
-            // a saturated total still fails the bound check below.
-            total = total.saturating_add(count as usize);
-        }
-        if total > NUM_LEAVES {
-            return Err(KeySetError::TooManyKeys(total));
         }
         // IDs increase, so ML-DSA-44 (the lowest) can only be the first entry.
-        if entry(&entries[..ENTRY_LEN]).0 != SchemeId::MlDsa44.to_u16() {
+        if entry(&entries[..ENTRY_LEN]) != SchemeId::MlDsa44.to_u16() {
             return Err(KeySetError::MissingMlDsa44);
         }
         Ok(Self(bytes))
+    }
+
+    /// Parses the key set that `bytes` starts with, and returns it with the
+    /// bytes after it.
+    pub fn split_prefix(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), KeySetError> {
+        let &n = bytes.first().ok_or(KeySetError::Empty)?;
+        let len = (n as usize).saturating_mul(ENTRY_LEN).saturating_add(1);
+        let (key_set, rest) = bytes.split_at_checked(len).ok_or(KeySetError::BadLength)?;
+        Ok((Self::parse(key_set)?, rest))
     }
 
     pub fn as_bytes(&self) -> &'a [u8] {
         self.0
     }
 
-    /// `(scheme, count)` for every entry, in order.
-    pub fn entries(&self) -> impl Iterator<Item = (SchemeId, u8)> + 'a {
-        self.0[1..].chunks(ENTRY_LEN).map(|e| {
-            let (id, count) = entry(e);
-            (SchemeId::from_u16(id).expect("checked by parse"), count)
-        })
+    /// The scheme of every key, in leaf order.
+    pub fn schemes(&self) -> impl Iterator<Item = SchemeId> + 'a {
+        self.0[1..]
+            .chunks(ENTRY_LEN)
+            .map(|e| SchemeId::from_u16(entry(e)).expect("checked by parse"))
     }
 
-    /// Total number of committed keys.
+    /// Number of committed keys: one per scheme.
     pub fn len(&self) -> usize {
-        self.entries().map(|(_, n)| n as usize).sum()
+        self.0[0] as usize
     }
 
     /// Never true: a key set has at least one key.
@@ -126,19 +119,9 @@ impl<'a> EncodedKeySet<'a> {
         false
     }
 
-    /// The leaf index of `(scheme, key_index)`, if the key set commits to it.
-    pub fn leaf_index(&self, scheme: SchemeId, key_index: u16) -> Option<usize> {
-        let mut offset = 0usize;
-        for (s, n) in self.entries() {
-            if s == scheme {
-                if key_index >= n as u16 {
-                    return None;
-                }
-                return offset.checked_add(key_index as usize);
-            }
-            offset = offset.checked_add(n as usize)?;
-        }
-        None
+    /// The leaf index of the key of `scheme`, if the key set commits to one.
+    pub fn leaf_index(&self, scheme: SchemeId) -> Option<usize> {
+        self.schemes().position(|s| s == scheme)
     }
 }
 
@@ -146,17 +129,27 @@ impl<'a> EncodedKeySet<'a> {
 mod tests {
     use super::*;
 
-    const DEFAULT: [u8; 10] = [3, 1, 1, 1, 1, 2, 1, 1, 3, 1];
+    const DEFAULT: [u8; 7] = [3, 1, 1, 1, 2, 1, 3];
 
     #[test]
     fn default_key_set() {
         let k = EncodedKeySet::parse(&DEFAULT).unwrap();
         assert_eq!(k.len(), 3);
-        assert_eq!(k.leaf_index(SchemeId::MlDsa44, 0), Some(0));
-        assert_eq!(k.leaf_index(SchemeId::FnDsaR3_512, 0), Some(1));
-        assert_eq!(k.leaf_index(SchemeId::SlhDsaSha2_128s, 0), Some(2));
-        assert_eq!(k.leaf_index(SchemeId::SlhDsaSha2_128s, 1), None);
-        assert_eq!(k.leaf_index(SchemeId::MlDsa65, 0), None);
+        assert_eq!(k.leaf_index(SchemeId::MlDsa44), Some(0));
+        assert_eq!(k.leaf_index(SchemeId::FnDsaR3_512), Some(1));
+        assert_eq!(k.leaf_index(SchemeId::SlhDsaSha2_128s), Some(2));
+        assert_eq!(k.leaf_index(SchemeId::MlDsa65), None);
+    }
+
+    #[test]
+    fn every_scheme_fits() {
+        let mut all = [0u8; MAX_ENCODED_LEN];
+        all[0] = SchemeId::ALL.len() as u8;
+        for (e, s) in all[1..].chunks_mut(ENTRY_LEN).zip(SchemeId::ALL) {
+            e.copy_from_slice(&s.to_u16().to_le_bytes());
+        }
+        let k = EncodedKeySet::parse(&all).unwrap();
+        assert!(k.schemes().eq(SchemeId::ALL));
     }
 
     #[test]
@@ -165,18 +158,15 @@ mod tests {
         for (bad, why) in [
             (&[][..], Empty),
             (&[0], Empty),
-            (&[1, 1, 1], BadLength),       // truncated
-            (&[1, 1, 1, 1, 0], BadLength), // trailing byte
-            (&[1, 1, 1, 0], ZeroCount(SchemeId::MlDsa44)),
-            (&[1, 0x99, 0x99, 1], UnknownScheme(0x9999)),
-            (&[2, 1, 2, 1, 1, 1, 1], NotIncreasing(SchemeId::MlDsa44)), // out of order
-            (&[2, 1, 1, 1, 1, 1, 1], NotIncreasing(SchemeId::MlDsa44)), // duplicate
-            (&[2, 1, 1, 30, 1, 2, 3], TooManyKeys(33)),
-            (&[1, 2, 1, 1], MissingMlDsa44), // ML-DSA-65 only
-            (&[2, 1, 2, 1, 1, 3, 1], MissingMlDsa44), // no ML-DSA-44
+            (&[1, 1], BadLength),       // truncated
+            (&[1, 1, 1, 0], BadLength), // trailing byte
+            (&[1, 0x99, 0x99], UnknownScheme(0x9999)),
+            (&[2, 1, 2, 1, 1], NotIncreasing(SchemeId::MlDsa44)), // out of order
+            (&[2, 1, 1, 1, 1], NotIncreasing(SchemeId::MlDsa44)), // two ML-DSA-44 keys
+            (&[1, 2, 1], MissingMlDsa44),                         // ML-DSA-65 only
+            (&[2, 1, 2, 1, 3], MissingMlDsa44),                   // no ML-DSA-44
         ] {
             assert_eq!(EncodedKeySet::parse(bad), Err(why), "{bad:?}");
         }
-        assert!(EncodedKeySet::parse(&[2, 1, 1, 30, 1, 2, 2]).is_ok());
     }
 }

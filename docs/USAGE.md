@@ -33,7 +33,7 @@ the chain at any time.
 ## Step 1. Pick your setup
 
 Each setup sets two shell arrays for Step 2: `WALLET_ARGS` says which wallet
-signs, `KEY_ARGS` says where the PQ keys and the update lock come from.
+signs, `KEY_ARGS` says where the PQ keys come from.
 
 ### 1a. You already have PQ keys, for example from an HSM
 
@@ -45,7 +45,7 @@ reads (as in 1b and 1c, where imported keys mix with derived ones), or only an
 address.
 
 ```sh
-KEY_ARGS=(--keys 0x0101=1 --import-key 0x0101:0:mldsa44.pk:mldsa44.sig)
+KEY_ARGS=(--keys 0x0101 --import-key 0x0101:mldsa44.pk:mldsa44.sig)
 ```
 
 Check a key's files before you register it: `solana-pq-keys verify --scheme
@@ -53,24 +53,22 @@ Check a key's files before you register it: `solana-pq-keys verify --scheme
 `ok` if the signature is a valid signature of the self-check message by that
 public key.
 
-Add more keys with more `--keys` and `--import-key` entries. Then set
+Add keys of more schemes with more `--keys` and `--import-key` entries, one
+key per scheme. Then set
 `WALLET_ARGS` like this:
 
-- **A wallet the tool can read:** as in 1b or 1c. The wallet signs here and
-  the update lock comes from its seed, unless you add `--lock-passphrase ASK`.
+- **A wallet the tool can read:** as in 1b or 1c. The wallet signs here.
 - **A wallet that is only an address** (hardware wallet, remote signer, MPC):
-  the tool cannot read its seed, so every key must be imported, the update
-  lock must come from a passphrase, and the wallet signs elsewhere, see
-  [Offline signing](#offline-signing).
+  the tool cannot read its seed, so every key must be imported, and the
+  wallet signs elsewhere, see [Offline signing](#offline-signing).
 
   ```sh
   WALLET=<your wallet address>
   WALLET_ARGS=(--wallet-address "$WALLET")
-  KEY_ARGS+=(--lock-passphrase ASK)
   ```
 
-  Choose the passphrase with real entropy and keep it: with the on-chain
-  nonce it is all that opens the lock for `update` and `close` (see
+  Keep the ML-DSA-44 key usable: its holder signs every later `update` and
+  `close` (see
   [Wallets without a readable seed](#wallets-without-a-readable-seed)).
 
 ### 1b. You have no PQ keys: make them now
@@ -85,25 +83,24 @@ made without it, `solana-pq-keys sign --scheme 0x0101 --secret-key mldsa44.sk
 
 ```sh
 solana-pq-keys new-key --scheme 0x0101 --out mldsa44 --self-check-signature   # mldsa44.pk, .sig, .sk
-KEY_ARGS=(--keys 0x0101=1 --import-key 0x0101:0:mldsa44.pk:mldsa44.sig)
+KEY_ARGS=(--keys 0x0101 --import-key 0x0101:mldsa44.pk:mldsa44.sig)
 ```
 
-`solana-pq-keys schemes` lists the scheme IDs. Make one key per `--keys`
-entry. The wallet's backup does not cover these keys: keep each `.sk` file,
+`solana-pq-keys schemes` lists the scheme IDs. Make one key per scheme of
+`--keys`. The wallet's backup does not cover these keys: keep each `.sk` file,
 like the key file, where only you can read it, and back them up. Then set
 `WALLET_ARGS` like this:
 
 - **A wallet the tool can read** (a keypair file or a mnemonic, as in 1c):
-  the wallet signs here and the update lock comes from its seed, unless you
-  add `--lock-passphrase ASK`.
+  the wallet signs here.
 
   ```sh
   WALLET_ARGS=(--keypair ~/.config/solana/id.json)   # or --mnemonic ASK
   ```
 
 - **A wallet that is only an address** (hardware wallet, remote signer, MPC):
-  as in 1a: the update lock comes from a passphrase and the wallet signs
-  elsewhere, see [Offline signing](#offline-signing).
+  as in 1a: the wallet signs elsewhere, see
+  [Offline signing](#offline-signing).
 
 ### 1c. Your wallet's seed is at hand (a keypair file or a mnemonic you hold)
 
@@ -165,12 +162,12 @@ works for any setup, and `update` and `close` work the same way, see
 
 ```sh
 # First run: build and sign what can be signed here, send nothing. Prints
-# BLOCKHASH, the message to sign and the NONCE of the new lock.
+# BLOCKHASH and the message to sign.
 solana-pq-key-registry register "${WALLET_ARGS[@]}" "${NET[@]}" "${KEY_ARGS[@]}" --key-file keys.json --sign-only
 # Sign the printed message with the wallet (base58 signature), then, within
 # 30 seconds, run the command again with the printed values.
 solana-pq-key-registry register "${WALLET_ARGS[@]}" "${NET[@]}" "${KEY_ARGS[@]}" --key-file keys.json \
-    --blockhash <BLOCKHASH> --lock-nonce <NONCE> --signer "$WALLET"=<SIGNATURE>
+    --blockhash <BLOCKHASH> --signer "$WALLET"=<SIGNATURE>
 ```
 
 If the wallet cannot sign within 30 seconds, add `--nonce <NONCE_ACCOUNT>` to
@@ -180,13 +177,54 @@ nonce; keep passing it with `--blockhash`.
 
 ### After registering
 
-`update` and `close` take the same `WALLET_ARGS` (and the same
-lock option, if you set one). For example, in 1c:
+`update` and `close` take the same `WALLET_ARGS`. The ML-DSA-44 key of the
+registered root authorizes them, so they also need to know the registered
+keys: its key file (`--registered-key-file`), or, when every key derives
+from the wallet seed, its key set (`--registered-keys`, by default the
+default key set). For example, in 1c:
 
 ```sh
-solana-pq-key-registry update "${WALLET_ARGS[@]}" "${NET[@]}" --keys 0x0101=2,0x0201=2 --key-file keys-2.json
-solana-pq-key-registry close  "${WALLET_ARGS[@]}" "${NET[@]}"
+solana-pq-key-registry update "${WALLET_ARGS[@]}" "${NET[@]}" --keys 0x0101,0x0201 --key-file keys-2.json
+solana-pq-key-registry close  "${WALLET_ARGS[@]}" "${NET[@]}" --registered-keys 0x0101,0x0201
 ```
+
+The tool signs with the ML-DSA-44 key of the registered root if the wallet
+seed derives it. If not, because the key is imported or the tool cannot
+read the seed, the command stops and prints the authorization message. The
+key's holder signs it, and the same command with
+`--authorization-signature SIGNATURE_FILE` goes on:
+
+```sh
+echo <MESSAGE> > auth.msg
+solana-pq-keys sign --scheme 0x0101 --secret-key mldsa44.sk --message auth.msg > auth.sig
+solana-pq-key-registry close "${WALLET_ARGS[@]}" "${NET[@]}" \
+    --registered-key-file keys.json --authorization-signature auth.sig \
+    --authorization-expiry <SLOT>
+```
+
+The authorization is good for about 30 seconds: it expires 150 slots after
+the current one. If signing takes longer, give it more slots with
+`--authorization-lifetime SLOTS`. The authorization message names the slot
+it expires after, so every later run of one command must be given that
+slot with `--authorization-expiry SLOT`; the command prints it. Do not make
+it last longer than the signing needs: an authorization in a transaction
+that did not land can be used until then by whoever can sign as the wallet.
+
+**Check the new root before you register or update it: a mistake cannot be
+undone.** The program never sees the key set that a new root commits to,
+only the root. A root without an ML-DSA-44 key, or whose ML-DSA-44 key
+nobody can sign with, is registered all the same, and then can never be
+updated or closed. This tool builds only key sets with ML-DSA-44 and
+self-checks every key before `register` and `update`; check a root made by
+other tools the same way.
+
+`update` and `close` send v1 transactions, which hold 4,096 bytes, and with
+the default key set they take about 4,050. So the wallet pays their fees
+(no `--fee-payer`), they cannot use `--nonce`, and the registered root can
+authorize them only if it has at most 7 schemes. `register` and `update` refuse a larger key set, whose root
+could never be replaced or closed. The ML-DSA-44 verification
+also takes nearly all of the 1,400,000 compute units a transaction may use;
+see [Update authorization](PROTOCOL.md#update-authorization).
 
 ## Storing the secret keys
 
@@ -195,7 +233,7 @@ seed when needed. To keep the secrets of the derived keys on their own, for
 example to hand one to a signer that must not see the wallet seed, add
 `--secret-dir DIR` to `solana-pq-keys root` or `self-check`, or to
 `solana-pq-key-registry register` or `update`. It writes
-one base64 file per derived key, `SCHEME-INDEX.seed`, to `DIR` (created
+one base64 file per derived key, `SCHEME.seed`, to `DIR` (created
 owner-only; it must not exist yet). `--secret-format` picks what is in it:
 
 - `seed` (the default): the 32 to 96 bytes (by scheme) that the scheme's deterministic key
@@ -203,7 +241,7 @@ owner-only; it must not exist yet). `--secret-format` picks what is in it:
   [docs/PROTOCOL.md](PROTOCOL.md). It is small, and it regenerates both
   the secret key and the public key with any backend that passes the
   known-answer tests.
-- `secret-key`: the expanded secret key, ready to sign with (`SCHEME-INDEX.sk`).
+- `secret-key`: the expanded secret key, ready to sign with (`SCHEME.sk`).
   Larger (1281 bytes, about 1.7 KB in base64, for FN-DSA-R3-512), but it needs
   no key generation. For ML-DSA the secret key is the 32-byte seed itself, so
   `secret-key` and `seed` files hold the same bytes.
@@ -230,13 +268,11 @@ every address has its own tree.
 - `--fee-payer <file>` pays the fees and the deposit, so the wallet itself
   needs no SOL.
 
-`update` and `close` reveal the secret of the current update lock. That only
-matters if an attacker can forge the wallet's signature, for example because
-its secret key is compromised or ed25519 is broken: the lock is a second
-factor on top of the wallet's signature, and once its secret is public the
-wallet's signature alone can change the registry. If such a transaction does
-not land, run `update` again (the same keys are fine) until a new lock is
-confirmed.
+`update` and `close` also carry an ML-DSA-44 signature of exactly what they
+do, by a key of the registered root. A transaction that does not land can
+simply be sent again by running the command again. Its authorization fits
+nothing else and expires (see [After registering](#after-registering)), so
+there is nothing to rotate.
 
 ## Wallets without a readable seed
 
@@ -245,27 +281,18 @@ its ed25519 seed, so the tool cannot derive PQ keys from it. Such a wallet is
 given by `--wallet-address` instead, and then:
 
 - **Every key is imported**: generated elsewhere, for example in an HSM or with `solana-pq-keys new-key`.
-  `--import-key SCHEME_ID:KEY_INDEX:PUBLIC_KEY_FILE:SIGNATURE_FILE` (repeat
+  `--import-key SCHEME_ID:PUBLIC_KEY_FILE:SIGNATURE_FILE` (repeat
   it per key) takes the base64 public key and the key holder's signature of
   the self-check message, which the tool verifies. Imported keys can also be
   mixed with derived ones when the seed is readable. The wallet backup does
   not cover an imported key, so keep the key file
   ([Imported keys](PROTOCOL.md#imported-keys)).
-- **The update lock comes from a passphrase**, like an ssh key's. (A wallet
-  whose seed the tool can read may use one too, instead of the seed; the
-  passphrase then replaces the seed as the lock source for good, and later
-  updates keep it. Only `update --new-lock-passphrase` changes it, and no
-  option moves a lock back to the seed.)
-  `--lock-passphrase ASK` asks for it on the terminal (twice when it is
-  set), and `--lock-passphrase FILE` reads the first line of a file that
-  only you can read (write `./ASK` for a file named `ASK`).
-  Nothing is stored locally: the passphrase and the nonce on chain are
-  enough to open the lock. The lock is public, so the passphrase must have
-  real entropy (about 80 bits, such as seven random words); see
-  [Passphrase lock](PROTOCOL.md#passphrase-lock). `update
-  --new-lock-passphrase ASK|FILE` changes it, and also moves a seed-derived lock to a
-  passphrase. A lock is never taken as given, so there is no way to register
-  one derived elsewhere.
+- **The key's holder authorizes `update` and `close`.** They need a
+  signature by the ML-DSA-44 key of the registered root, which the tool
+  cannot make: it prints the message, the holder signs it, and
+  `--authorization-signature SIGNATURE_FILE` passes the signature
+  in, see [After registering](#after-registering). The tool has the public
+  keys from `--registered-key-file`.
 - **The wallet signs elsewhere**, with the two-step flow of
   [Offline signing](#offline-signing).
 
@@ -282,22 +309,15 @@ root, which holds nothing temporary such as a blockhash, and a wallet the tool
 can read (`--keypair`, `--mnemonic`) signs directly.
 
 Run `register`, `update` or `close` with `--sign-only`: it signs what it can,
-sends nothing, and prints the blockhash, the message to sign and, for
-`register` and `update`, the nonce of the new lock (one `label: value` line each,
-for scripts). Sign the message with
+sends nothing, and prints the blockhash and the message to sign (one
+`label: value` line each, for scripts). Sign the message with
 the wallet, then within 30 seconds (the blockhash expires after 150 slots, about 30
 seconds at 200 ms per slot)
-run the same command again, without `--sign-only` and with `--blockhash`,
-`--lock-nonce` (`register` and `update` only) and
+run the same command again, without `--sign-only` and with `--blockhash` and
 `--signer ADDRESS=SIGNATURE` (the signature in base58),
 which rebuilds the same transaction and sends it. No key file is written
 until the transaction is confirmed.
-The 30 seconds include the second run's passphrase prompt (twice, for a
-new lock) and the wallet's confirmation, so use a passphrase file there,
-or be ready. `--lock-nonce` is only for the nonce that the `--sign-only`
-run just printed: never pass one that an earlier transaction used, because
-the unlock of every used nonce is public and a lock built on it is open.
-The tool refuses only the current one.
+The 30 seconds include the wallet's confirmation, so be ready.
 
 ### Durable nonce
 
@@ -305,8 +325,7 @@ When the wallet cannot sign within 30 seconds (an air-gapped signer, several
 people, a remote signer queue), use a durable nonce account instead of a
 recent blockhash, as with the Solana CLI. The transaction then advances the
 nonce account in its first instruction, its blockhash is the nonce the
-account holds, and it stays valid until the account is advanced. Not to be
-confused with `--lock-nonce`, the 16-byte nonce of the update lock.
+account holds, and it stays valid until the account is advanced.
 
 ```sh
 # Once: a nonce account, with the fee payer (here payer.json) as its authority.
@@ -315,34 +334,38 @@ solana create-nonce-account nonce.json 0.01 --keypair payer.json
 NONCE_ACCOUNT="$(solana-keygen pubkey nonce.json)"
 
 # First run: as above, with --nonce. The printed blockhash is the durable nonce.
-solana-pq-key-registry close "${WALLET_ARGS[@]}" "${NET[@]}" --fee-payer payer.json \
+solana-pq-key-registry register "${WALLET_ARGS[@]}" "${NET[@]}" --fee-payer payer.json \
     --nonce "$NONCE_ACCOUNT" --sign-only
 # The wallet signs the printed message whenever it can; then:
-solana-pq-key-registry close "${WALLET_ARGS[@]}" "${NET[@]}" --fee-payer payer.json \
+solana-pq-key-registry register "${WALLET_ARGS[@]}" "${NET[@]}" --fee-payer payer.json \
     --nonce "$NONCE_ACCOUNT" --blockhash <BLOCKHASH> --signer "$WALLET"=<SIGNATURE>
 ```
 
 - The nonce authority signs too. It is the fee payer by default (the wallet
   if there is no `--fee-payer`); otherwise pass `--nonce-authority` with its
   keypair file, or with its address and later its `--signer`.
-- Pass the printed `--blockhash` in the second run, and for `register` and
-  `update` the printed `--lock-nonce`, as above. The CLI then refuses the run
-  if the nonce account was advanced since, so the signed transaction runs at
-  most once. `--lock-nonce` needs `--blockhash`, with `--nonce` too. Without
-  `--blockhash` (`close`) the CLI takes the nonce the account holds now, and an
-  advanced account shows only as an invalid signature.
+- Pass the printed `--blockhash` in the second run, as above. The CLI then
+  refuses the run if the nonce account was advanced since, so the signed
+  transaction runs at most once. Without `--blockhash` the CLI takes the
+  nonce the account holds now, and an advanced account shows only as an
+  invalid signature.
 - To cancel a signed transaction, advance the nonce account:
   `solana new-nonce <NONCE_ACCOUNT>`. Every transaction that uses the
   account advances it, so use one account per pending transaction.
-- No deadline also means a longer exposure: an `update` or `close` message
-  contains the current unlock, so keep it private for as long as it is
-  pending, or rotate the lock as the warning says.
+- With the default key set, `update` and `close` cannot use a durable
+  nonce: it takes their transaction over the size limit (see
+  [After registering](#after-registering)). With or without one, pass the
+  same `--authorization-expiry`, and the same `--authorization-signature`
+  file if there is one, to both runs, so that both build the same
+  transaction. With a durable nonce the transaction still has a deadline,
+  the expiry of its authorization: set it as late as the signing needs.
 
 ## Key sets and key files
 
-- `--keys` picks which keys to commit, as `scheme_id=count` in hex, e.g.
-  `--keys 0x0101=2,0x0201=2`. `solana-pq-keys schemes` lists the
-  IDs. The default is `0x0101=1,0x0201=1,0x0301=1`. A non-default key set is
+- `--keys` picks which schemes to commit a key of, as scheme IDs in hex,
+  each at most once and ML-DSA-44 (`0x0101`) among them, e.g.
+  `--keys 0x0101,0x0201`. `solana-pq-keys schemes` lists the
+  IDs. The default is `0x0101,0x0201,0x0301`. A non-default key set is
   needed to rebuild the root, so back it up.
 - `--key-file <path>` writes the wallet address, the key set, the root and
   every committed public key (no secrets). It is what a wallet needs after

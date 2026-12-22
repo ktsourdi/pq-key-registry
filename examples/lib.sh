@@ -6,8 +6,9 @@
 #   NET             `-u URL --program-id ID` for the CLI
 #   step, run       print a heading, print and run a command
 #   new_keypair F   make the keypair file F, readable by you only
-#   fund F          airdrop 2 SOL to the address of keypair file F
-#   demo_passphrase F   write a demo passphrase to F, readable by you only
+#   fund F          airdrop 2 SOL to F, a keypair file or an address
+#   field, below    read a value the CLI printed
+#   slot_after N    the slot N slots after the current one
 #
 # Needs the Solana CLI 4.4 or later (`solana`, `solana-keygen`,
 # `solana-test-validator`, `cargo build-sbf`) on PATH. Env:
@@ -40,12 +41,22 @@ field() {
     [[ -n "$value" ]] || { echo "error: no '$1' line in $2" >&2; return 1; }
     printf '%s\n' "$value"
 }
-# Prints the command quoted so that it can be pasted into a shell, then runs it.
+# below LABEL FILE: the line of FILE after the first one that ends with LABEL.
+below() {
+    local value
+    value="$(awk -v l="$1" 'f { print; exit } substr($0, length($0) - length(l) + 1) == l { f = 1 }' "$2")"
+    [[ -n "$value" ]] || { echo "error: nothing below '$1' in $2" >&2; return 1; }
+    printf '%s\n' "$value"
+}
+# Prints the command to stderr, quoted so that it can be pasted into a shell,
+# then runs it: `run CMD >FILE` writes only the output of CMD to FILE.
 run() {
     local arg
-    printf '$'
-    for arg in "$@"; do arg="${arg//"$CLI"/solana-pq-key-registry}"; printf ' %q' "${arg//"$KEYGEN"/solana-pq-keys}"; done
-    printf '\n'
+    {
+        printf '$'
+        for arg in "$@"; do arg="${arg//"$CLI"/solana-pq-key-registry}"; printf ' %q' "${arg//"$KEYGEN"/solana-pq-keys}"; done
+        printf '\n'
+    } >&2
     "$@"
 }
 
@@ -55,18 +66,18 @@ new_keypair() {
 }
 
 fund() {
+    local address="$1"
+    [[ -f "$1" ]] && address="$(solana-keygen pubkey "$1")"
     for _ in 1 2 3; do
-        run solana -u "$URL" airdrop 2 "$(solana-keygen pubkey "$1")" && return 0
+        run solana -u "$URL" airdrop 2 "$address" && return 0
         sleep 2
     done
     echo "error: airdrop failed, see $WORK/validator.log" >&2
     return 1
 }
 
-demo_passphrase() {
-    printf '$ echo "demo only passphrase, use seven random words instead" > %s\n' "$1"
-    echo "demo only passphrase, use seven random words instead" > "$1"
-    chmod 600 "$1"
+slot_after() {
+    echo $(( $(solana -u "$URL" slot) + $1 ))
 }
 
 cleanup() {

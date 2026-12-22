@@ -1,5 +1,6 @@
 [toolchain]
-# mollusk-svm 0.18 (program tests) needs Agave 4.4, which needs rustc >= 1.98.1.
+# solana-rpc-client 5 (CLI) needs rustc >= 1.99.1; mollusk-svm 0.18 (program
+# tests) needs Agave 4.4, which needs rustc >= 1.98.1.
 # `cargo build-sbf` uses its own Solana toolchain and ignores this.
-channel = "1.98.1"
+channel = "1.99.1"
 components = ["clippy", "rustfmt"]

@@ -89,18 +89,18 @@ Wallet:
 
 Keys:
       --keys <KEYS>
-          Keys to commit: comma-separated `scheme_id=count`, IDs in hex (e.g. `0x0101=1,0x0301=4`). Defaults to one ML-DSA-44, one FN-DSA-R3-512 and one SLH-DSA-SHA2-128s key. Back up a non-default value with the wallet: it is needed to rebuild the root
+          Schemes to commit a key of: comma-separated scheme IDs in hex, each at most once, ML-DSA-44 (`0x0101`) among them (e.g. `0x0101,0x0301`). Defaults to ML-DSA-44, FN-DSA-R3-512 and SLH-DSA-SHA2-128s. Back up a non-default value with the wallet: it is needed to rebuild the root
 
-          [default: 0x0101=1,0x0201=1,0x0301=1]
+          [default: 0x0101,0x0201,0x0301]
 
       --import-key <SPEC>
-          Commit a key generated elsewhere instead of deriving it, as `SCHEME_ID:KEY_INDEX:PUBLIC_KEY_FILE:SIGNATURE_FILE`; repeatable. For advanced use only: the wallet backup does not cover it, so keep the key file. See docs/PROTOCOL.md, "Imported keys"
+          Commit a key generated elsewhere instead of deriving it, as `SCHEME_ID:PUBLIC_KEY_FILE:SIGNATURE_FILE`; repeatable. For advanced use only: the wallet backup does not cover it, so keep the key file. See docs/PROTOCOL.md, "Imported keys"
 
       --key-file <KEY_FILE>
           Write the wallet, key set, root and every public key to this JSON file (no secrets; proofs follow from the keys). Refuses to overwrite an existing file
 
       --secret-dir <DIR>
-          Also write the secret of every derived key to this directory, one base64 file `SCHEME-INDEX.seed` or `.sk` each (see `--secret-format`), so a key can be used without the wallet seed. Created owner-only; never overwrites. Imported keys are skipped: this tool never held them. These files are secrets: whoever reads one can sign with that key. Directory must not already exist; the command creates it
+          Also write the secret of every derived key to this directory, one base64 file `SCHEME.seed` or `.sk` each (see `--secret-format`), so a key can be used without the wallet seed. Created owner-only; never overwrites. Imported keys are skipped: this tool never held them. These files are secrets: whoever reads one can sign with that key. Directory must not already exist; the command creates it
 
       --secret-format <SECRET_FORMAT>
           What `--secret-dir` stores: `seed`, the input of the scheme's deterministic key generation, or `secret-key`, the expanded secret key
@@ -149,18 +149,18 @@ Wallet:
 
 Keys:
       --keys <KEYS>
-          Keys to commit: comma-separated `scheme_id=count`, IDs in hex (e.g. `0x0101=1,0x0301=4`). Defaults to one ML-DSA-44, one FN-DSA-R3-512 and one SLH-DSA-SHA2-128s key. Back up a non-default value with the wallet: it is needed to rebuild the root
+          Schemes to commit a key of: comma-separated scheme IDs in hex, each at most once, ML-DSA-44 (`0x0101`) among them (e.g. `0x0101,0x0301`). Defaults to ML-DSA-44, FN-DSA-R3-512 and SLH-DSA-SHA2-128s. Back up a non-default value with the wallet: it is needed to rebuild the root
 
-          [default: 0x0101=1,0x0201=1,0x0301=1]
+          [default: 0x0101,0x0201,0x0301]
 
       --import-key <SPEC>
-          Commit a key generated elsewhere instead of deriving it, as `SCHEME_ID:KEY_INDEX:PUBLIC_KEY_FILE:SIGNATURE_FILE`; repeatable. For advanced use only: the wallet backup does not cover it, so keep the key file. See docs/PROTOCOL.md, "Imported keys"
+          Commit a key generated elsewhere instead of deriving it, as `SCHEME_ID:PUBLIC_KEY_FILE:SIGNATURE_FILE`; repeatable. For advanced use only: the wallet backup does not cover it, so keep the key file. See docs/PROTOCOL.md, "Imported keys"
 
       --key-file <KEY_FILE>
           Write the wallet, key set, root and every public key to this JSON file (no secrets; proofs follow from the keys). Refuses to overwrite an existing file
 
       --secret-dir <DIR>
-          Also write the secret of every derived key to this directory, one base64 file `SCHEME-INDEX.seed` or `.sk` each (see `--secret-format`), so a key can be used without the wallet seed. Created owner-only; never overwrites. Imported keys are skipped: this tool never held them. These files are secrets: whoever reads one can sign with that key. Directory must not already exist; the command creates it
+          Also write the secret of every derived key to this directory, one base64 file `SCHEME.seed` or `.sk` each (see `--secret-format`), so a key can be used without the wallet seed. Created owner-only; never overwrites. Imported keys are skipped: this tool never held them. These files are secrets: whoever reads one can sign with that key. Directory must not already exist; the command creates it
 
       --secret-format <SECRET_FORMAT>
           What `--secret-dir` stores: `seed`, the input of the scheme's deterministic key generation, or `secret-key`, the expanded secret key
@@ -246,8 +246,8 @@ Usage: solana-pq-key-registry [OPTIONS] <COMMAND>
 
 Commands:
   register  Self-check every key, then register the resulting root for the wallet
-  update    Self-check every key, then replace the wallet's registered root with the resulting one and set a fresh update lock. Takes no root as input, like `register`. With the same keys, it only rotates the lock
-  close     Delete the wallet's registry and reclaim its rent deposit. The wallet then has no registered root
+  update    Self-check every key, then replace the wallet's registered root with the resulting one. Takes no root as input, like `register`. The ML-DSA-44 key of the registered root authorizes it
+  close     Delete the wallet's registry and reclaim its rent deposit. The wallet then has no registered root. The ML-DSA-44 key of the registered root authorizes it
   status    Show a wallet's registered root. Needs no secret. With `--key-file` or `--root`, fails unless the registered root matches
   help      Print this message or the help of the given subcommand(s)
 
@@ -293,18 +293,18 @@ Wallet:
 
 Keys:
       --keys <KEYS>
-          Keys to commit: comma-separated `scheme_id=count`, IDs in hex (e.g. `0x0101=1,0x0301=4`). Defaults to one ML-DSA-44, one FN-DSA-R3-512 and one SLH-DSA-SHA2-128s key. Back up a non-default value with the wallet: it is needed to rebuild the root
+          Schemes to commit a key of: comma-separated scheme IDs in hex, each at most once, ML-DSA-44 (`0x0101`) among them (e.g. `0x0101,0x0301`). Defaults to ML-DSA-44, FN-DSA-R3-512 and SLH-DSA-SHA2-128s. Back up a non-default value with the wallet: it is needed to rebuild the root
 
-          [default: 0x0101=1,0x0201=1,0x0301=1]
+          [default: 0x0101,0x0201,0x0301]
 
       --import-key <SPEC>
-          Commit a key generated elsewhere instead of deriving it, as `SCHEME_ID:KEY_INDEX:PUBLIC_KEY_FILE:SIGNATURE_FILE`; repeatable. For advanced use only: the wallet backup does not cover it, so keep the key file. See docs/PROTOCOL.md, "Imported keys"
+          Commit a key generated elsewhere instead of deriving it, as `SCHEME_ID:PUBLIC_KEY_FILE:SIGNATURE_FILE`; repeatable. For advanced use only: the wallet backup does not cover it, so keep the key file. See docs/PROTOCOL.md, "Imported keys"
 
       --key-file <KEY_FILE>
           Write the wallet, key set, root and every public key to this JSON file (no secrets; proofs follow from the keys). Refuses to overwrite an existing file
 
       --secret-dir <DIR>
-          Also write the secret of every derived key to this directory, one base64 file `SCHEME-INDEX.seed` or `.sk` each (see `--secret-format`), so a key can be used without the wallet seed. Created owner-only; never overwrites. Imported keys are skipped: this tool never held them. These files are secrets: whoever reads one can sign with that key. Directory must not already exist; the command creates it
+          Also write the secret of every derived key to this directory, one base64 file `SCHEME.seed` or `.sk` each (see `--secret-format`), so a key can be used without the wallet seed. Created owner-only; never overwrites. Imported keys are skipped: this tool never held them. These files are secrets: whoever reads one can sign with that key. Directory must not already exist; the command creates it
 
       --secret-format <SECRET_FORMAT>
           What `--secret-dir` stores: `seed`, the input of the scheme's deterministic key generation, or `secret-key`, the expanded secret key
@@ -342,19 +342,12 @@ Signing:
 
       --signer <ADDRESS=SIGNATURE>
           `ADDRESS=SIGNATURE` of a signer that signed elsewhere, the signature in base58; repeatable
-
-Lock:
-      --lock-passphrase <ASK|FILE>
-          Derive the lock from a passphrase: `ASK` asks for it on the terminal, anything else is a file whose first line is read (only you can read it). It must have real entropy (see docs/PROTOCOL.md, "Passphrase lock"): the lock is public, so it can be guessed against offline
-
-      --lock-nonce <LOCK_NONCE>
-          The nonce of the new update lock (16 bytes, base64, not a durable nonce), as `--sign-only` printed it, to rebuild the same transaction. Needs the `--blockhash` printed with it, which bounds its use: a recent blockhash expires, and with `--nonce` the nonce account must still hold it. Default: a fresh random one. Never use a lock nonce that an earlier transaction has used: its unlock is public
 ```
 
 ### update
 
 ```text
-Self-check every key, then replace the wallet's registered root with the resulting one and set a fresh update lock. Takes no root as input, like `register`. With the same keys, it only rotates the lock
+Self-check every key, then replace the wallet's registered root with the resulting one. Takes no root as input, like `register`. The ML-DSA-44 key of the registered root authorizes it
 
 Usage: solana-pq-key-registry update [OPTIONS] <--keypair <KEYPAIR>|--wallet-address <WALLET_ADDRESS>|--mnemonic <ASK|FILE>>
 
@@ -385,18 +378,18 @@ Wallet:
 
 Keys:
       --keys <KEYS>
-          Keys to commit: comma-separated `scheme_id=count`, IDs in hex (e.g. `0x0101=1,0x0301=4`). Defaults to one ML-DSA-44, one FN-DSA-R3-512 and one SLH-DSA-SHA2-128s key. Back up a non-default value with the wallet: it is needed to rebuild the root
+          Schemes to commit a key of: comma-separated scheme IDs in hex, each at most once, ML-DSA-44 (`0x0101`) among them (e.g. `0x0101,0x0301`). Defaults to ML-DSA-44, FN-DSA-R3-512 and SLH-DSA-SHA2-128s. Back up a non-default value with the wallet: it is needed to rebuild the root
 
-          [default: 0x0101=1,0x0201=1,0x0301=1]
+          [default: 0x0101,0x0201,0x0301]
 
       --import-key <SPEC>
-          Commit a key generated elsewhere instead of deriving it, as `SCHEME_ID:KEY_INDEX:PUBLIC_KEY_FILE:SIGNATURE_FILE`; repeatable. For advanced use only: the wallet backup does not cover it, so keep the key file. See docs/PROTOCOL.md, "Imported keys"
+          Commit a key generated elsewhere instead of deriving it, as `SCHEME_ID:PUBLIC_KEY_FILE:SIGNATURE_FILE`; repeatable. For advanced use only: the wallet backup does not cover it, so keep the key file. See docs/PROTOCOL.md, "Imported keys"
 
       --key-file <KEY_FILE>
           Write the wallet, key set, root and every public key to this JSON file (no secrets; proofs follow from the keys). Refuses to overwrite an existing file
 
       --secret-dir <DIR>
-          Also write the secret of every derived key to this directory, one base64 file `SCHEME-INDEX.seed` or `.sk` each (see `--secret-format`), so a key can be used without the wallet seed. Created owner-only; never overwrites. Imported keys are skipped: this tool never held them. These files are secrets: whoever reads one can sign with that key. Directory must not already exist; the command creates it
+          Also write the secret of every derived key to this directory, one base64 file `SCHEME.seed` or `.sk` each (see `--secret-format`), so a key can be used without the wallet seed. Created owner-only; never overwrites. Imported keys are skipped: this tool never held them. These files are secrets: whoever reads one can sign with that key. Directory must not already exist; the command creates it
 
       --secret-format <SECRET_FORMAT>
           What `--secret-dir` stores: `seed`, the input of the scheme's deterministic key generation, or `secret-key`, the expanded secret key
@@ -435,21 +428,27 @@ Signing:
       --signer <ADDRESS=SIGNATURE>
           `ADDRESS=SIGNATURE` of a signer that signed elsewhere, the signature in base58; repeatable
 
-Lock:
-      --lock-passphrase <ASK|FILE>
-          Derive the lock from a passphrase: `ASK` asks for it on the terminal, anything else is a file whose first line is read (only you can read it). It must have real entropy (see docs/PROTOCOL.md, "Passphrase lock"): the lock is public, so it can be guessed against offline
+Authorization:
+      --registered-key-file <FILE>
+          Key file of the registered root, as `register` or `update` wrote it. Default: the registered root is rebuilt from the wallet seed and `--registered-keys`
 
-      --lock-nonce <LOCK_NONCE>
-          The nonce of the new update lock (16 bytes, base64, not a durable nonce), as `--sign-only` printed it, to rebuild the same transaction. Needs the `--blockhash` printed with it, which bounds its use: a recent blockhash expires, and with `--nonce` the nonce account must still hold it. Default: a fresh random one. Never use a lock nonce that an earlier transaction has used: its unlock is public
+      --registered-keys <KEYS>
+          Key set of the registered root, all of it derived from the wallet seed. Default: one ML-DSA-44, one FN-DSA-R3-512 and one SLH-DSA-SHA2-128s key
 
-      --new-lock-passphrase <ASK|FILE>
-          Set the lock of a new passphrase, in place of the current lock: `ASK` asks for it twice on the terminal, anything else is a file to read. The current lock is still opened as usual, so this also moves a seed-derived lock to a passphrase
+      --authorization-signature <FILE>
+          The authorization signature, made elsewhere: a file holding the base64 signature of the authorization message by the ML-DSA-44 key of the registered root. For a root whose ML-DSA-44 key does not derive from the wallet seed. Without it, the command prints the message to sign
+
+      --authorization-lifetime <SLOTS>
+          How many slots after the current one the authorization is good for: a transaction that did not land cannot be sent by someone else after. Default: 150, about 30 seconds. Pass more if signing takes longer. The command prints the slot the authorization expires after, for `--authorization-expiry`
+
+      --authorization-expiry <SLOT>
+          Last slot the authorization is good in, in place of `--authorization-lifetime`. Pass the same slot in every run of one command (with `--authorization-signature` or `--signer`), so that each run builds the same authorization
 ```
 
 ### close
 
 ```text
-Delete the wallet's registry and reclaim its rent deposit. The wallet then has no registered root
+Delete the wallet's registry and reclaim its rent deposit. The wallet then has no registered root. The ML-DSA-44 key of the registered root authorizes it
 
 Usage: solana-pq-key-registry close [OPTIONS] <--keypair <KEYPAIR>|--wallet-address <WALLET_ADDRESS>|--mnemonic <ASK|FILE>>
 
@@ -489,8 +488,12 @@ Signing:
       --destination <DESTINATION>
           Where the rent deposit goes. Default: the wallet
 
-Lock:
-      --lock-passphrase <ASK|FILE>  Derive the lock from a passphrase: `ASK` asks for it on the terminal, anything else is a file whose first line is read (only you can read it). It must have real entropy (see docs/PROTOCOL.md, "Passphrase lock"): the lock is public, so it can be guessed against offline
+Authorization:
+      --registered-key-file <FILE>      Key file of the registered root, as `register` or `update` wrote it. Default: the registered root is rebuilt from the wallet seed and `--registered-keys`
+      --registered-keys <KEYS>          Key set of the registered root, all of it derived from the wallet seed. Default: one ML-DSA-44, one FN-DSA-R3-512 and one SLH-DSA-SHA2-128s key
+      --authorization-signature <FILE>  The authorization signature, made elsewhere: a file holding the base64 signature of the authorization message by the ML-DSA-44 key of the registered root. For a root whose ML-DSA-44 key does not derive from the wallet seed. Without it, the command prints the message to sign
+      --authorization-lifetime <SLOTS>  How many slots after the current one the authorization is good for: a transaction that did not land cannot be sent by someone else after. Default: 150, about 30 seconds. Pass more if signing takes longer. The command prints the slot the authorization expires after, for `--authorization-expiry`
+      --authorization-expiry <SLOT>     Last slot the authorization is good in, in place of `--authorization-lifetime`. Pass the same slot in every run of one command (with `--authorization-signature` or `--signer`), so that each run builds the same authorization
 ```
 
 ### status

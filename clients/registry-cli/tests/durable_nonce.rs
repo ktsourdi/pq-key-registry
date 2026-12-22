@@ -6,7 +6,6 @@
 mod common;
 
 use {
-    base64::{engine::general_purpose::STANDARD as BASE64, Engine},
     common::*,
     serial_test::serial,
     solana_address::Address,
@@ -15,9 +14,8 @@ use {
 };
 
 /// `update` with `--nonce`: `--sign-only` prints the durable nonce as the
-/// blockhash, and the second run, with that `--blockhash` and `--lock-nonce`,
-/// checks it against the nonce account, rebuilds the same transaction and
-/// sends it. Without `--blockhash`, `--lock-nonce` is refused. The wallet
+/// blockhash, and the second run, with that `--blockhash`, checks it against
+/// the nonce account, rebuilds the same transaction and sends it. The wallet
 /// pays, so it is also the default nonce authority.
 #[test]
 #[serial]
@@ -25,13 +23,13 @@ fn update_with_a_durable_nonce_sign_only_then_signer() {
     let f = Fixture::new("nonce-update");
     f.holder_files();
     registered(&f);
-    let before = f.registry();
+    let auth = authorized(&f, update, &[]);
     let wallet = f.wallet.pubkey();
     let nonce = f.nonce_account(&wallet);
     let durable = f.durable_nonce(&nonce);
     let nonce_arg = nonce.to_string();
 
-    let unsent = sign_only(&f, update, &["--nonce", &nonce_arg]);
+    let unsent = sign_only(&f, update, &with(&auth, &["--nonce", &nonce_arg]));
     let printed = &unsent.printed;
     assert_eq!(unsent.blockhash, durable.to_string());
     assert_eq!(field(printed, "nonce account:"), nonce_arg);
@@ -46,28 +44,13 @@ fn update_with_a_durable_nonce_sign_only_then_signer() {
     );
     assert_eq!(field(printed, "missing:"), wallet.to_string());
 
-    let without_blockhash = [
-        "--nonce",
-        &nonce_arg,
-        "--lock-nonce",
-        unsent.lock_nonce(),
-        "--signer",
-        &unsent.signer(&f.wallet),
-    ];
-    let out = update(&f, &without_blockhash);
-    assert!(!out.status.success(), "{}", text(&out));
-    assert!(text(&out).contains("--blockhash"), "{}", text(&out));
-    assert_eq!(f.registry(), before);
-    assert_eq!(f.durable_nonce(&nonce), durable);
-
     let out = unsent.send(&[&f.wallet]);
     assert!(out.status.success(), "{}", text(&out));
     // The very transaction that was signed landed: it advanced the nonce
-    // account and set the lock with the printed nonce.
+    // account and set the new root.
     assert_eq!(field(&text(&out), "updated:"), unsent.signature(&f.wallet));
     assert_ne!(f.durable_nonce(&nonce), durable);
-    let (after, _) = f.registry().unwrap();
-    assert_eq!(BASE64.encode(after.lock_nonce), unsent.lock_nonce());
+    assert_eq!(f.registry().unwrap().0.root, f.new_root());
 }
 
 /// What the node says of a transaction whose fee payer has no account.
@@ -75,8 +58,9 @@ const REFUSED: &str = "Attempt to debit an account but found no record of a prio
 
 /// A send that fails with `--nonce` says the signed transaction can still
 /// land until the nonce account is advanced, and how to cancel it; without
-/// `--nonce` it does not. The node refuses the transaction because its fee
-/// payer has no funds.
+/// `--nonce` it does not. The node refuses the transaction because the wallet,
+/// which pays for it, has no funds. (Another fee payer, a nonce and an
+/// authorization together do not fit in a transaction.)
 #[test]
 #[serial]
 fn a_failed_send_with_a_durable_nonce_says_how_to_cancel() {
@@ -84,20 +68,14 @@ fn a_failed_send_with_a_durable_nonce_says_how_to_cancel() {
     f.holder_files();
     registered(&f);
     let before = f.registry();
-    let payer = Keypair::new();
-    write_keypair_file(&payer, f.path("payer.json")).unwrap();
-    let payer_file = f.path("payer.json").display().to_string();
-    // The fee payer is the default nonce authority.
-    let nonce = f.nonce_account(&payer.pubkey());
+    let auth = authorized(&f, update, &[]);
+    let nonce = f.nonce_account(&f.wallet.pubkey());
     let durable = f.durable_nonce(&nonce);
     let nonce_arg = nonce.to_string();
+    f.empty_wallet();
 
-    // Signs the `--sign-only` message of `update` with `flags` and sends it,
-    // paid for by the empty fee payer.
-    let rerun = |flags: &[&str]| {
-        let flags = [&["--fee-payer", &payer_file], flags].concat();
-        sign_only(&f, update, &flags).send(&[&f.wallet])
-    };
+    // Signs the `--sign-only` message of `update` with `flags` and sends it.
+    let rerun = |flags: &[&str]| sign_only(&f, update, &with(&auth, flags)).send(&[&f.wallet]);
 
     let out = rerun(&["--nonce", &nonce_arg]);
     let printed = text(&out);
@@ -113,7 +91,6 @@ fn a_failed_send_with_a_durable_nonce_says_how_to_cancel() {
         printed.contains(&format!("solana new-nonce {nonce}")),
         "{printed}"
     );
-    assert!(printed.contains("revealed the current unlock"), "{printed}");
 
     let out = rerun(&[]);
     let printed = text(&out);
@@ -174,23 +151,22 @@ fn a_wrong_or_advanced_nonce_account_is_refused() {
     registered(&f);
     let before = f.registry();
     let wallet = f.wallet.pubkey();
+    let auth = authorized(&f, close, &[]);
+    let close = |extra: &[&str]| close(&f, &with(&auth, extra));
 
     let nonce_arg = f.nonce_account(&Address::new_unique()).to_string();
-    let out = close(&f, &["--sign-only", "--nonce", &nonce_arg]);
+    let out = close(&["--sign-only", "--nonce", &nonce_arg]);
     assert!(!out.status.success());
     assert!(text(&out).contains("--nonce-authority"), "{}", text(&out));
 
     let nonce_arg = f.nonce_account(&wallet).to_string();
     let stale = Address::new_from_array([1; 32]).to_string();
-    let out = close(
-        &f,
-        &["--sign-only", "--nonce", &nonce_arg, "--blockhash", &stale],
-    );
+    let out = close(&["--sign-only", "--nonce", &nonce_arg, "--blockhash", &stale]);
     assert!(!out.status.success());
     assert!(text(&out).contains("advanced since"), "{}", text(&out));
 
     // The wallet is an account of the system program, but holds no nonce.
-    let out = close(&f, &["--sign-only", "--nonce", &wallet.to_string()]);
+    let out = close(&["--sign-only", "--nonce", &wallet.to_string()]);
     assert!(!out.status.success());
     assert!(text(&out).contains("not a nonce account"), "{}", text(&out));
     assert_eq!(f.registry(), before);
@@ -206,20 +182,23 @@ fn an_advanced_nonce_without_blockhash_is_named_in_the_error() {
     f.holder_files();
     registered(&f);
     let before = f.registry();
-    let wallet = f.wallet.pubkey();
-    let nonce = f.nonce_account(&wallet);
+    let auth = authorized(&f, close, &[]);
+    let nonce = f.nonce_account(&f.wallet.pubkey());
     let nonce_arg = nonce.to_string();
+    let flags = with(&auth, &["--nonce", &nonce_arg]);
 
-    let unsent = sign_only(&f, close, &["--nonce", &nonce_arg]);
+    let unsent = sign_only(&f, close, &flags);
 
     f.advance_nonce(&nonce);
     let out = close(
         &f,
-        &["--nonce", &nonce_arg, "--signer", &unsent.signer(&f.wallet)],
+        &[&flags[..], &["--signer", &unsent.signer(&f.wallet)]].concat(),
     );
     let printed = text(&out);
     assert!(!out.status.success(), "{printed}");
     assert!(printed.contains("invalid signature"), "{printed}");
+    // The authorization's expiry is in the message too.
+    assert!(printed.contains("`--authorization-expiry`"), "{printed}");
     assert!(
         printed.contains(&format!("nonce account {nonce} was advanced since")),
         "{printed}"

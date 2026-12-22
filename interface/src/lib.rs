@@ -10,16 +10,17 @@
 //! - [`scheme`]: signature scheme identifiers and tree dimensions.
 //! - [`key_set`]: the encoded key set the registered root commits to.
 //! - [`merkle`]: leaf/node/root hashing and key verification.
-//! - [`lock`]: the update lock that guards `Update` and `Close`.
+//! - [`authorization`]: the ML-DSA-44 signature that authorizes `Update` and
+//!   `Close`.
 //! - [`state`]: the registry account layout.
 //! - [`instruction`]: instruction encoding and, with `alloc`, builders.
 //!
 //! See [`docs/PROTOCOL.md`](https://github.com/solana-program/pq-key-registry/blob/main/docs/PROTOCOL.md) for the full protocol.
 
+pub mod authorization;
 pub mod error;
 pub mod instruction;
 pub mod key_set;
-pub mod lock;
 pub mod merkle;
 pub mod scheme;
 pub mod state;

@@ -3,7 +3,7 @@
 //! wallet, key set, key file and secret handling. Nothing here uses the
 //! network, so `solana-pq-keys` has no network dependency.
 //!
-//! Secrets (`--mnemonic`, `--bip39-passphrase`, `--lock-passphrase`) are never
+//! Secrets (`--mnemonic`, `--bip39-passphrase`) are never
 //! command-line arguments, which leak into shell history and the process
 //! list: each is asked for on the terminal or read from a private file.
 

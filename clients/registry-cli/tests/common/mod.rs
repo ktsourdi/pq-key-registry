@@ -17,18 +17,18 @@ use {
     solana_keypair::{write_keypair_file, Keypair},
     solana_nonce::{state::State, versions::Versions},
     solana_pq_key_registry_interface::{
-        find_registry_address, lock::LockNonce, scheme::SchemeId, state::Registry,
+        authorization::SCHEME, find_registry_address, state::Registry,
     },
     solana_pq_key_registry_keys::{
-        backend::{RustCryptoBackend, SignatureBackend},
-        derive::LockSecret,
-        tree::SELF_CHECK_MESSAGE,
+        backend::{KeyPair, RustCryptoBackend, SignatureBackend},
+        keyset::KeySet,
+        tree::{checked_commitment_with, Commitment, ImportedKey, SELF_CHECK_MESSAGE},
     },
     solana_rpc_client::rpc_client::RpcClient,
     solana_rpc_client_api::client_error::Error as ClientError,
     solana_signature::Signature,
     solana_signer::Signer,
-    solana_system_interface::instruction::{advance_nonce_account, create_nonce_account},
+    solana_system_interface::instruction::{advance_nonce_account, create_nonce_account, transfer},
     solana_transaction::Transaction,
     std::{
         fs,
@@ -44,9 +44,6 @@ use {
 
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
-
-/// The passphrase of the update lock, in the `pass` file of `holder_files`.
-pub const PASSPHRASE: &str = "correct horse battery staple";
 
 /// How long the validator may take to make its first block.
 const STARTUP: Duration = Duration::from_secs(30);
@@ -181,34 +178,94 @@ impl Fixture {
         self.dir.join(name)
     }
 
-    /// Where `register` writes the key file.
+    /// Where `register` writes the key file, which `update` and `close` read.
     pub fn key_file(&self) -> PathBuf {
         self.path("keys.json")
     }
 
+    /// The imported ML-DSA-44 key, which only its holder can sign with.
+    pub fn holder_key(&self) -> KeyPair {
+        RustCryptoBackend
+            .keypair_from_seed(SCHEME, &[7u8; 32])
+            .unwrap()
+    }
+
+    /// The ML-DSA-44 key that `update` moves the wallet to, imported too.
+    pub fn new_key(&self) -> KeyPair {
+        RustCryptoBackend
+            .keypair_from_seed(SCHEME, &[8u8; 32])
+            .unwrap()
+    }
+
+    /// The holder's signature of `message`, written to the file `name` in
+    /// base64.
+    pub fn holder_signs(&self, message: &[u8], name: &str) -> PathBuf {
+        let sig = RustCryptoBackend
+            .sign(SCHEME, &self.holder_key().secret_key, message)
+            .unwrap();
+        fs::write(self.path(name), BASE64.encode(&sig)).unwrap();
+        self.path(name)
+    }
+
     /// The imported key's holder makes the key and its self-check signature
-    /// (`key.pk`, `key.sig`); the wallet's keypair is written for `wallet_sign`,
+    /// (`key.pk`, `key.sig`), and so does the holder of the key that `update`
+    /// moves to (`new.pk`, `new.sig`); the wallet's keypair is written for `wallet_sign`,
     /// which stands in for the hardware wallet. Both stand-ins live here, not
     /// in the released tool, because the holder's secret key is never needed.
     pub fn holder_files(&self) {
-        let backend = RustCryptoBackend;
-        let scheme: SchemeId = "0x0101".parse().unwrap();
-        let kp = backend
-            .keypair_from_seed(scheme, &vec![7u8; scheme.keygen_seed_len()])
-            .unwrap();
-        let sig = backend
-            .sign(scheme, &kp.secret_key, SELF_CHECK_MESSAGE)
-            .unwrap();
-        fs::write(self.path("key.pk"), BASE64.encode(&kp.public_key)).unwrap();
-        fs::write(self.path("key.sig"), BASE64.encode(&sig)).unwrap();
+        fs::write(
+            self.path("key.pk"),
+            BASE64.encode(&self.holder_key().public_key),
+        )
+        .unwrap();
+        self.holder_signs(SELF_CHECK_MESSAGE, "key.sig");
+        let new = self.new_key();
+        fs::write(self.path("new.pk"), BASE64.encode(&new.public_key)).unwrap();
+        fs::write(
+            self.path("new.sig"),
+            BASE64.encode(Self::self_check_signature(&new)),
+        )
+        .unwrap();
         write_keypair_file(&self.wallet, self.path("wallet.json")).unwrap();
-        let pass = self.path("pass");
-        fs::write(&pass, format!("{PASSPHRASE}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&pass, fs::Permissions::from_mode(0o600)).unwrap();
-        }
+    }
+
+    fn self_check_signature(key: &KeyPair) -> Vec<u8> {
+        RustCryptoBackend
+            .sign(SCHEME, &key.secret_key, SELF_CHECK_MESSAGE)
+            .unwrap()
+    }
+
+    /// The keys `register` commits: the imported key alone.
+    pub fn commitment(&self) -> Commitment {
+        self.commitment_to(self.holder_key())
+    }
+
+    /// The root `update` moves the wallet to: of the new key alone.
+    pub fn new_root(&self) -> Hash {
+        self.new_commitment().root()
+    }
+
+    /// The keys `update` commits: the new key alone.
+    pub fn new_commitment(&self) -> Commitment {
+        self.commitment_to(self.new_key())
+    }
+
+    /// The commitment of the wallet to the imported key `key` alone.
+    fn commitment_to(&self, key: KeyPair) -> Commitment {
+        let imported = ImportedKey {
+            scheme: SCHEME,
+            self_check_signature: Self::self_check_signature(&key),
+            public_key: key.public_key,
+        };
+        let key_set: KeySet = "0x0101".parse().unwrap();
+        checked_commitment_with(
+            &RustCryptoBackend,
+            self.wallet.pubkey().to_bytes(),
+            None,
+            &key_set,
+            &[imported],
+        )
+        .unwrap()
     }
 
     pub fn cli(&self, args: &[&str]) -> Output {
@@ -238,13 +295,6 @@ impl Fixture {
         Some((registry, account.lamports))
     }
 
-    /// The lock that the passphrase of `holder_files` sets with `nonce`.
-    pub fn passphrase_lock(&self, nonce: &LockNonce) -> Hash {
-        LockSecret::from_passphrase(PASSPHRASE, &self.wallet.pubkey().to_bytes())
-            .unwrap()
-            .lock(nonce)
-    }
-
     /// Sends `instructions` in a transaction that the wallet pays for and
     /// signs, with `signers`.
     fn send(
@@ -261,6 +311,17 @@ impl Fixture {
             self.rpc.get_latest_blockhash()?,
         );
         self.rpc.send_and_confirm_transaction(&tx)
+    }
+
+    /// Sends all the wallet has elsewhere, so that it can pay for nothing.
+    pub fn empty_wallet(&self) {
+        let wallet = self.wallet.pubkey();
+        // The fee of a transaction with one signature.
+        let balance = self.rpc.get_balance(&wallet).unwrap();
+        let left = balance.checked_sub(5_000).unwrap();
+        self.send(&[transfer(&wallet, &Address::new_unique(), left)], &[])
+            .unwrap();
+        assert_eq!(self.rpc.get_balance(&wallet).unwrap(), 0);
     }
 
     /// Creates a nonce account of `authority`, paid for by the wallet, and
@@ -315,44 +376,44 @@ pub fn text(out: &Output) -> String {
     )
 }
 
-/// The value printed after `label` on its line, if there is such a line.
-pub fn find_field(output: &str, label: &str) -> Option<String> {
+/// The value printed after `label` on its line.
+pub fn field(output: &str, label: &str) -> String {
     output
         .lines()
         .find_map(|l| l.strip_prefix(label))
-        .map(|value| value.trim().to_string())
+        .unwrap_or_else(|| panic!("no {label:?} in:\n{output}"))
+        .trim()
+        .to_string()
 }
 
-/// The value printed after `label` on its line.
-pub fn field(output: &str, label: &str) -> String {
-    find_field(output, label).unwrap_or_else(|| panic!("no {label:?} in:\n{output}"))
-}
-
-/// `command` of the wallet, whose lock is under the passphrase, with `extra`
-/// arguments. `register` and `update` take the imported key, and `register`
-/// writes the key file.
+/// `command` of the wallet with `extra` arguments. `register` takes the
+/// imported key and writes the key file; `update` takes the new key; `update`
+/// and `close` read the key file.
 fn wallet_command(f: &Fixture, command: &str, extra: &[&str]) -> Output {
     let address = f.wallet.pubkey().to_string();
-    let pass = f.path("pass").display().to_string();
-    let import = format!(
-        "0x0101:0:{}:{}",
-        f.path("key.pk").display(),
-        f.path("key.sig").display()
-    );
     let key_file = f.key_file().display().to_string();
-    let mut args = vec![
-        command,
-        "--wallet-address",
-        &address,
-        "--lock-passphrase",
-        &pass,
-    ];
-    if command != "close" {
-        args.extend_from_slice(&["--keys", "0x0101=1", "--import-key", &import]);
+    let import = |key: &str| {
+        format!(
+            "0x0101:{}:{}",
+            f.path(&format!("{key}.pk")).display(),
+            f.path(&format!("{key}.sig")).display()
+        )
+    };
+    let (key, new) = (import("key"), import("new"));
+    let mut args = vec![command, "--wallet-address", &address];
+    match command {
+        "register" => args.extend_from_slice(&["--keys", "0x0101", "--import-key", &key]),
+        "update" => args.extend_from_slice(&["--keys", "0x0101", "--import-key", &new]),
+        _ => {}
     }
-    if command == "register" {
-        args.extend_from_slice(&["--key-file", &key_file]);
-    }
+    args.extend_from_slice(&[
+        if command == "register" {
+            "--key-file"
+        } else {
+            "--registered-key-file"
+        },
+        &key_file,
+    ]);
     args.extend_from_slice(extra);
     f.cli(&args)
 }
@@ -362,7 +423,7 @@ pub fn register(f: &Fixture, extra: &[&str]) -> Output {
     wallet_command(f, "register", extra)
 }
 
-/// `update` of the wallet to the imported key, with `extra` arguments.
+/// `update` of the wallet to the new key, with `extra` arguments.
 pub fn update(f: &Fixture, extra: &[&str]) -> Output {
     wallet_command(f, "update", extra)
 }
@@ -386,8 +447,6 @@ pub struct Unsent<'a> {
     /// The message that the missing signers sign.
     pub message: Vec<u8>,
     pub blockhash: String,
-    /// `close` sets no lock, so it prints no nonce.
-    lock_nonce: Option<String>,
 }
 
 /// Runs `command` with `--sign-only` and `flags`, which must succeed.
@@ -403,17 +462,11 @@ pub fn sign_only<'a>(f: &'a Fixture, command: WalletCommand, flags: &[&str]) -> 
             .decode(field(&printed, "message to sign (base64):"))
             .unwrap(),
         blockhash: field(&printed, "blockhash:"),
-        lock_nonce: find_field(&printed, "lock-nonce:"),
         printed,
     }
 }
 
 impl Unsent<'_> {
-    /// The printed nonce of the new lock.
-    pub fn lock_nonce(&self) -> &str {
-        self.lock_nonce.as_deref().expect("no lock-nonce printed")
-    }
-
     /// The signature of `keypair` on the message, made elsewhere, as a
     /// hardware wallet makes it.
     pub fn signature(&self, keypair: &Keypair) -> String {
@@ -425,15 +478,12 @@ impl Unsent<'_> {
         format!("{}={}", keypair.pubkey(), self.signature(keypair))
     }
 
-    /// The second run: the same flags, with the printed blockhash and lock
-    /// nonce and the signatures of `signers`.
+    /// The second run: the same flags, with the printed blockhash and
+    /// the signatures of `signers`.
     pub fn send(&self, signers: &[&Keypair]) -> Output {
         let signers: Vec<String> = signers.iter().map(|keypair| self.signer(keypair)).collect();
         let mut args: Vec<&str> = self.flags.iter().map(String::as_str).collect();
         args.extend_from_slice(&["--blockhash", &self.blockhash]);
-        if let Some(lock_nonce) = &self.lock_nonce {
-            args.extend_from_slice(&["--lock-nonce", lock_nonce]);
-        }
         for signer in &signers {
             args.extend_from_slice(&["--signer", signer]);
         }
@@ -441,10 +491,56 @@ impl Unsent<'_> {
     }
 }
 
-/// Registers the wallet in two steps, as `register.rs` does, and returns the
-/// nonce of its lock.
-pub fn registered(f: &Fixture) -> LockNonce {
+/// Registers the wallet in two steps, as `register.rs` does, and returns its
+/// registry.
+pub fn registered(f: &Fixture) -> Registry {
     let out = sign_only(f, register, &[]).send(&[&f.wallet]);
     assert!(out.status.success(), "{}", text(&out));
-    f.registry().expect("no registry on chain").0.lock_nonce
+    f.registry().expect("no registry on chain").0
+}
+
+/// The authorization message a command printed for the key's holder: the
+/// line after the one that announces it.
+pub fn authorization_message(output: &str) -> Vec<u8> {
+    let mut lines = output.lines();
+    lines
+        .find(|l| l.ends_with("authorization message (base64):"))
+        .unwrap_or_else(|| panic!("no authorization message in:\n{output}"));
+    BASE64.decode(lines.next().unwrap().trim()).unwrap()
+}
+
+/// The `--authorization-expiry` a command printed with the authorization
+/// message: the last slot the authorization is good in.
+pub fn authorization_expiry(output: &str) -> u64 {
+    let (_, rest) = output
+        .split_once("--authorization-expiry ")
+        .unwrap_or_else(|| panic!("no authorization expiry in:\n{output}"));
+    let digits = rest.split(|c: char| !c.is_ascii_digit()).next().unwrap();
+    digits.parse().unwrap()
+}
+
+/// `flags`, and those that authorize `command` with them: the key's holder
+/// signs the message that the command prints, and the expiry slot in it is
+/// repeated. The lifetime leaves time for slow test runs.
+pub fn authorized(f: &Fixture, command: WalletCommand, flags: &[&str]) -> Vec<String> {
+    let printed = text(&command(
+        f,
+        &[&["--authorization-lifetime", "1000"], flags].concat(),
+    ));
+    let signature = f.holder_signs(&authorization_message(&printed), "auth.sig");
+    let mut all: Vec<String> = flags.iter().map(|flag| flag.to_string()).collect();
+    all.extend([
+        "--authorization-signature".to_string(),
+        signature.display().to_string(),
+        "--authorization-expiry".to_string(),
+        authorization_expiry(&printed).to_string(),
+    ]);
+    all
+}
+
+/// `flags` as arguments of a command, followed by `extra`.
+pub fn with<'a>(flags: &'a [String], extra: &[&'a str]) -> Vec<&'a str> {
+    let mut all: Vec<&str> = flags.iter().map(String::as_str).collect();
+    all.extend_from_slice(extra);
+    all
 }

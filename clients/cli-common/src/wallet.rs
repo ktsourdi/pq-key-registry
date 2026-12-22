@@ -15,8 +15,7 @@ use {
 /// The wallet: a keypair file, or a BIP39 mnemonic and an account index. Its
 /// ed25519 seed is what the PQ keys are derived from (see docs/PROTOCOL.md).
 /// A wallet whose seed this tool cannot read is given by `--wallet-address`:
-/// every key must then be imported, the lock must come from a passphrase, and
-/// the transaction is signed elsewhere.
+/// every key must then be imported, and the transaction is signed elsewhere.
 ///
 /// The mnemonic and the BIP39 passphrase are never command-line arguments,
 /// which would leak into shell history and the process list: each is asked for
@@ -168,7 +167,7 @@ mod tests {
         );
         assert_eq!(
             encode_base64(commitment.root().as_ref()),
-            "6N1aOfrehWgbhKtEpKh4l4RdCbKB9EuUz4fcudR44uU="
+            "FPOSYQUte0dzIj7Gc/9dCoPf5fIZ/izA1rBtB/hrPqI="
         );
         let _ = std::fs::remove_file(file);
     }

@@ -1,7 +1,7 @@
 //! Merkle commitment to the key set.
 //!
 //! ```text
-//! leaf      = SHA256(tag(LEAF_TAG) || scheme_id:u16le || key_index:u16le || SHA256(pk))
+//! leaf      = SHA256(tag(LEAF_TAG) || scheme_id:u16le || SHA256(pk))
 //! node      = SHA256(tag(NODE_TAG) || left || right)
 //! empty     = [0u8; 32]          (unused leaves)
 //! tree_root = the node at level TREE_HEIGHT
@@ -15,6 +15,11 @@
 //! sits at each leaf and that every other leaf is empty. The tree has fixed
 //! height [`TREE_HEIGHT`]; a proof is exactly `TREE_HEIGHT` siblings, ordered
 //! from the leaf upwards.
+//!
+//! Keys take the first leaves, so a sibling whose subtree starts at or after
+//! leaf `key_set.len()` is the root of a subtree of empty leaves, a constant.
+//! A compact proof leaves those siblings out ([`compact_proof`],
+//! [`expand_proof`]): it is what `Update` and `Close` carry.
 
 use {
     crate::{
@@ -44,12 +49,11 @@ pub fn public_key_hash(public_key: &[u8]) -> Hash {
     hashv(&[public_key])
 }
 
-pub fn leaf_hash(scheme: SchemeId, key_index: u16, public_key_hash: &Hash) -> Hash {
+pub fn leaf_hash(scheme: SchemeId, public_key_hash: &Hash) -> Hash {
     hashv(&[
         &tag_len(LEAF_TAG),
         LEAF_TAG,
         &scheme.to_u16().to_le_bytes(),
-        &key_index.to_le_bytes(),
         public_key_hash.as_ref(),
     ])
 }
@@ -88,8 +92,58 @@ pub fn tree_root_from_proof(leaf: &Hash, leaf_index: usize, proof: &MerkleProof)
     Some(acc)
 }
 
+/// For each level of the path of `leaf_index`, whether the sibling is the
+/// root of a subtree of empty leaves, when keys take the first `num_keys`
+/// leaves.
+fn empty_siblings(leaf_index: usize, num_keys: usize) -> [bool; TREE_HEIGHT] {
+    let mut idx = leaf_index;
+    let mut width = 1usize;
+    core::array::from_fn(|_| {
+        // The first leaf of the sibling's subtree.
+        let first = (idx ^ 1).saturating_mul(width);
+        idx >>= 1;
+        width = width.saturating_mul(2);
+        first >= num_keys
+    })
+}
+
+/// The siblings of `proof` that [`expand_proof`] cannot compute, from the
+/// leaf upwards.
+pub fn compact_proof(
+    leaf_index: usize,
+    num_keys: usize,
+    proof: &MerkleProof,
+) -> impl Iterator<Item = &Hash> {
+    proof
+        .iter()
+        .zip(empty_siblings(leaf_index, num_keys))
+        .filter_map(|(sibling, empty)| (!empty).then_some(sibling))
+}
+
+/// The proof of `leaf_index` whose siblings that are not roots of empty
+/// subtrees are the 32-byte hashes of `compact`, or `None` if `compact` is
+/// not exactly those.
+pub fn expand_proof(leaf_index: usize, num_keys: usize, compact: &[u8]) -> Option<MerkleProof> {
+    let (siblings, []) = compact.as_chunks::<{ core::mem::size_of::<Hash>() }>() else {
+        return None;
+    };
+    let mut siblings = siblings.iter();
+    let mut proof = [EMPTY_LEAF; TREE_HEIGHT];
+    // The root of a subtree of empty leaves at the current level.
+    let mut empty_root = EMPTY_LEAF;
+    for (sibling, empty) in proof.iter_mut().zip(empty_siblings(leaf_index, num_keys)) {
+        *sibling = if empty {
+            empty_root
+        } else {
+            Hash::new_from_array(*siblings.next()?)
+        };
+        empty_root = node_hash(&empty_root, &empty_root);
+    }
+    siblings.next().is_none().then_some(proof)
+}
+
 /// The check the patched runtime makes before accepting a key for `wallet`:
-/// the key set commits to `(scheme, key_index)`, and the key's leaf, at the
+/// the key set commits to a key of `scheme`, and the key's leaf, at the
 /// index the key set assigns it, leads through `proof` to a tree whose
 /// registered root is `root`.
 pub fn verify_key(
@@ -97,14 +151,13 @@ pub fn verify_key(
     wallet: &[u8; 32],
     key_set: &EncodedKeySet,
     scheme: SchemeId,
-    key_index: u16,
     public_key_hash: &Hash,
     proof: &MerkleProof,
 ) -> bool {
-    let Some(leaf_index) = key_set.leaf_index(scheme, key_index) else {
+    let Some(leaf_index) = key_set.leaf_index(scheme) else {
         return false;
     };
-    let leaf = leaf_hash(scheme, key_index, public_key_hash);
+    let leaf = leaf_hash(scheme, public_key_hash);
     let Some(tree_root) = tree_root_from_proof(&leaf, leaf_index, proof) else {
         return false;
     };
@@ -117,14 +170,14 @@ mod tests {
 
     #[test]
     fn key_verification() {
-        // Two ML-DSA-44 keys: leaf 1 is (MlDsa44, 1). Hand-build its path:
-        // sibling leaf 0 at level 0, then arbitrary siblings above.
-        let set = [1, 1, 1, 2];
+        // ML-DSA-44 and FN-DSA-R3-512: leaf 1 is the FN-DSA key. Hand-build
+        // its path: sibling leaf 0 at level 0, then arbitrary siblings above.
+        let set = [2, 1, 1, 1, 2];
         let set = EncodedKeySet::parse(&set).unwrap();
         let wallet = [5; 32];
         let pk = public_key_hash(b"pk");
         let l0 = Hash::new_from_array([1u8; 32]);
-        let l1 = leaf_hash(SchemeId::MlDsa44, 1, &pk);
+        let l1 = leaf_hash(SchemeId::FnDsaR3_512, &pk);
         let mut proof = [Hash::new_from_array([7u8; 32]); TREE_HEIGHT];
         proof[0] = l0;
         let mut tree_root = node_hash(&l0, &l1);
@@ -134,73 +187,92 @@ mod tests {
         assert_eq!(tree_root_from_proof(&l1, 1, &proof), Some(tree_root));
         assert_eq!(tree_root_from_proof(&l1, NUM_LEAVES, &proof), None);
         let root = registered_root(&wallet, &set, &tree_root);
-        assert!(verify_key(
-            &root,
-            &wallet,
-            &set,
-            SchemeId::MlDsa44,
-            1,
-            &pk,
-            &proof
-        ));
+        let verify = |wallet: &[u8; 32], set: &EncodedKeySet, scheme, pk: &Hash| {
+            verify_key(&root, wallet, set, scheme, pk, &proof)
+        };
+        assert!(verify(&wallet, &set, SchemeId::FnDsaR3_512, &pk));
         // Another wallet, key, scheme or key set does not verify.
-        assert!(!verify_key(
-            &root,
-            &[6; 32],
-            &set,
-            SchemeId::MlDsa44,
-            1,
-            &pk,
-            &proof
-        ));
+        assert!(!verify(&[6; 32], &set, SchemeId::FnDsaR3_512, &pk));
         let other_pk = public_key_hash(b"other");
-        assert!(!verify_key(
-            &root,
-            &wallet,
-            &set,
-            SchemeId::MlDsa44,
-            1,
-            &other_pk,
-            &proof
-        ));
-        assert!(!verify_key(
-            &root,
-            &wallet,
-            &set,
-            SchemeId::MlDsa44,
-            0,
-            &pk,
-            &proof
-        ));
-        assert!(!verify_key(
-            &root,
-            &wallet,
-            &set,
-            SchemeId::MlDsa44,
-            2,
-            &pk,
-            &proof
-        ));
-        assert!(!verify_key(
-            &root,
-            &wallet,
-            &set,
-            SchemeId::MlDsa65,
-            1,
-            &pk,
-            &proof
-        ));
-        let bigger = [1, 1, 1, 3];
-        let bigger = EncodedKeySet::parse(&bigger).unwrap();
-        assert!(!verify_key(
-            &root,
-            &wallet,
-            &bigger,
-            SchemeId::MlDsa44,
-            1,
-            &pk,
-            &proof
-        ));
+        assert!(!verify(&wallet, &set, SchemeId::FnDsaR3_512, &other_pk));
+        assert!(!verify(&wallet, &set, SchemeId::MlDsa44, &pk));
+        assert!(!verify(&wallet, &set, SchemeId::FnDsaR3_1024, &pk));
+        // FN-DSA-R3-512 stays at leaf 1, so only the root's commitment to
+        // the key set rejects this.
+        let other = [3, 1, 1, 1, 2, 1, 3];
+        let other = EncodedKeySet::parse(&other).unwrap();
+        assert!(!verify(&wallet, &other, SchemeId::FnDsaR3_512, &pk));
+    }
+
+    /// Builds the tree of `leaves` and returns its root and the proof of
+    /// `leaf_index`.
+    fn tree(leaves: &[Hash], leaf_index: usize) -> (Hash, MerkleProof) {
+        let mut level = [EMPTY_LEAF; NUM_LEAVES];
+        level[..leaves.len()].copy_from_slice(leaves);
+        let mut idx = leaf_index;
+        let proof = core::array::from_fn(|_| {
+            let sibling = level[idx ^ 1];
+            // Only the first half, quarter and so on of `level` is the tree.
+            let below = level;
+            for (node, pair) in level.iter_mut().zip(below.chunks(2)) {
+                *node = node_hash(&pair[0], &pair[1]);
+            }
+            idx /= 2;
+            sibling
+        });
+        (level[0], proof)
+    }
+
+    #[test]
+    fn compact_proofs_leave_out_empty_subtrees() {
+        let leaves: [Hash; NUM_LEAVES] =
+            core::array::from_fn(|i| leaf_hash(SchemeId::MlDsa44, &public_key_hash(&[i as u8])));
+        // (keys, leaf, siblings kept)
+        for (num_keys, leaf_index, kept) in [
+            (1, 0, 0),
+            (2, 0, 1),
+            (2, 1, 1),
+            (3, 0, 2),
+            (3, 2, 1),
+            (4, 3, 2),
+            (5, 0, 3),
+            (5, 4, 1),
+            (17, 16, 1),
+            (17, 0, 5),
+            (NUM_LEAVES, NUM_LEAVES - 1, 5),
+        ] {
+            let (root, proof) = tree(&leaves[..num_keys], leaf_index);
+            assert_eq!(
+                tree_root_from_proof(&leaves[leaf_index], leaf_index, &proof),
+                Some(root)
+            );
+            let mut compact = [0u8; 32 * (TREE_HEIGHT + 1)];
+            let mut len = 0;
+            for sibling in compact_proof(leaf_index, num_keys, &proof) {
+                compact[len..len + 32].copy_from_slice(sibling.as_bytes());
+                len += 32;
+            }
+            assert_eq!(len, 32 * kept, "{num_keys} keys, leaf {leaf_index}");
+            assert_eq!(
+                expand_proof(leaf_index, num_keys, &compact[..len]),
+                Some(proof)
+            );
+            // A sibling too many, too few, or cut short.
+            assert_eq!(
+                expand_proof(leaf_index, num_keys, &compact[..len + 1]),
+                None
+            );
+            assert_eq!(
+                expand_proof(leaf_index, num_keys, &compact[..len + 32]),
+                None
+            );
+            if kept > 0 {
+                assert_eq!(
+                    expand_proof(leaf_index, num_keys, &compact[..len - 32]),
+                    None
+                );
+            }
+        }
     }
 
     /// The tags are length-prefixed: computed independently with Python's
@@ -215,32 +287,27 @@ mod tests {
         assert_eq!(
             hex::encode(leaf_hash(
                 SchemeId::FnDsaR3_512,
-                3,
                 &Hash::new_from_array([9; 32])
             )),
-            "a2d5a546a6517510ee45ba4fe7cd62d3e06f970c40e7cfa87110f1a29136e0a1"
+            "1e0bb01a6ec42b8436b5707b454a4e3a5bc6e2448976f42efcd3eaef3e999d9e"
         );
-        let set = [3, 1, 1, 1, 1, 2, 1, 1, 3, 1];
+        let set = [3, 1, 1, 1, 2, 1, 3];
         assert_eq!(
             hex::encode(registered_root(
                 &[1; 32],
                 &EncodedKeySet::parse(&set).unwrap(),
                 &Hash::new_from_array([2; 32])
             )),
-            "848849b829c231da29a4560875afeadbca472549e5319b5bc55a86f03ff4c536"
+            "47f232aa2c7c2e89a86cff856c4c6db1c083fdf3c12c7f9471f3d9a969a86c05"
         );
     }
 
     #[test]
-    fn leaf_binds_scheme_and_index() {
+    fn leaf_binds_scheme() {
         let pk = public_key_hash(b"pk");
         assert_ne!(
-            leaf_hash(SchemeId::MlDsa44, 0, &pk),
-            leaf_hash(SchemeId::MlDsa65, 0, &pk)
-        );
-        assert_ne!(
-            leaf_hash(SchemeId::MlDsa44, 0, &pk),
-            leaf_hash(SchemeId::MlDsa44, 1, &pk)
+            leaf_hash(SchemeId::MlDsa44, &pk),
+            leaf_hash(SchemeId::MlDsa65, &pk)
         );
     }
 }
